@@ -8,6 +8,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/ndk/26.3.11579264
+            .deps
+            work/debug.keystore
+          key: machlator-v1
       - run: python tools/build_apk.py --accept-licenses
       - uses: actions/upload-artifact@v4
         with:
