@@ -25,9 +25,12 @@ class JavaProbeService : Service() {
         const val EXTRA_ARGV = "probe_argv"
         const val EXTRA_ENV = "probe_env"
         const val EXTRA_CWD = "probe_cwd"
+        const val EXTRA_DRIVER_DIR = "probe_driver_dir"
+        const val EXTRA_DRIVER_LIB = "probe_driver_lib"
 
         fun start(ctx: Context, gameRoot: String, dataDir: String, logPath: String, exePath: String,
-                  argv: Array<String>, env: Array<String>, cwd: String) {
+                  argv: Array<String>, env: Array<String>, cwd: String,
+                  driverDir: String, driverLib: String) {
             ctx.startService(Intent(ctx, JavaProbeService::class.java)
                 .putExtra(EXTRA_GAME_ROOT, gameRoot)
                 .putExtra(EXTRA_DATA_DIR, dataDir)
@@ -35,7 +38,9 @@ class JavaProbeService : Service() {
                 .putExtra(EXTRA_EXE_PATH, exePath)
                 .putExtra(EXTRA_ARGV, argv)
                 .putExtra(EXTRA_ENV, env)
-                .putExtra(EXTRA_CWD, cwd))
+                .putExtra(EXTRA_CWD, cwd)
+                .putExtra(EXTRA_DRIVER_DIR, driverDir)
+                .putExtra(EXTRA_DRIVER_LIB, driverLib))
         }
     }
 
@@ -52,6 +57,8 @@ class JavaProbeService : Service() {
         val argv = intent?.getStringArrayExtra(EXTRA_ARGV) ?: arrayOf("-version")
         val env = intent?.getStringArrayExtra(EXTRA_ENV) ?: emptyArray()
         val cwd = intent?.getStringExtra(EXTRA_CWD).orEmpty()
+        val driverDir = intent?.getStringExtra(EXTRA_DRIVER_DIR).orEmpty()
+        val driverLib = intent?.getStringExtra(EXTRA_DRIVER_LIB).orEmpty()
         if (logPath.isEmpty()) {
             stopSelf(startId)
             return START_NOT_STICKY
@@ -61,14 +68,15 @@ class JavaProbeService : Service() {
             var code = -1
             var failure: Throwable? = null
             append(logPath, "start: pid=${android.os.Process.myPid()} exe=$exePath argv=${argv.joinToString(" ")} " +
-                "cwd=$cwd env=${env.joinToString(" ")}")
+                "cwd=$cwd driver=${if (driverLib.isEmpty()) "system" else "$driverDir/$driverLib"} " +
+                "env=${env.joinToString(" ")}")
             try {
                 MachlatorJni.nativeSetLaunchScript(argv, env, cwd)
                 // No window: the runtime starts Vulkan headless, then loads the program as the game's main image.
                 code = MachlatorJni.nativeRunGame(
                     null, 1920, 1080, gameRoot, dataDir, logPath,
                     0, false, false, false,
-                    "", "", "", 0, 0, false,
+                    driverDir, driverLib, "", 0, 0, false,
                     "", "", "", 0, 50, false, 60f,
                     0, false, "", "", exePath, "",
                 )

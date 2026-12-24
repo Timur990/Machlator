@@ -771,6 +771,17 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
     has_bda_ = (vk12.bufferDeviceAddress == VK_TRUE);
+    // Physical devices that report Vulkan 1.1 (Qualcomm's Adreno driver on Android 14) expose the 1.2 buffer device
+    // address and draw indirect count entry points only when the KHR extensions that promoted them are enabled;
+    // without them vkGetDeviceProcAddr returns NULL and the loader's core trampoline jumps to a null slot.
+    const bool khr_bda = has_bda_ && avail_set.count("VK_KHR_buffer_device_address") != 0;
+    if (khr_bda) dev_exts.push_back("VK_KHR_buffer_device_address");
+    const bool khr_draw_count = vk12.drawIndirectCount && avail_set.count("VK_KHR_draw_indirect_count") != 0;
+    if (khr_draw_count) dev_exts.push_back("VK_KHR_draw_indirect_count");
+    if (khr_bda || khr_draw_count) {
+        MLR_LOGI(kTag, "Promoted 1.2 device extensions enabled: VK_KHR_buffer_device_address=%u, "
+                 "VK_KHR_draw_indirect_count=%u", khr_bda ? 1u : 0u, khr_draw_count ? 1u : 0u);
+    }
 
     {
         // Wave width of translated shaders (kTranslatorWave, vk_context.hpp). Adreno 825 / 830 (a8xx gen1): 64 only

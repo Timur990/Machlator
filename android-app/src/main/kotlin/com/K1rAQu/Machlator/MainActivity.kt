@@ -476,9 +476,11 @@ class MainActivity : Activity(), TurnedScreen {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val logFile = File(LogStorage.getLogsDir(this), "java_probe_${stamp}.log")
         val env = arrayOf("C7X_BOOTSTRAPPER=" + File(cristalix, "bin/CristalixLauncher").absolutePath)
+        val driver = DriverStore.find(this, setup.driverId)
         runCatching {
             JavaProbeService.start(this, gameRootPath(), data.absolutePath, logFile.absolutePath, java.absolutePath,
-                arrayOf("-version"), env, runtimeBin.absolutePath)
+                arrayOf("-version"), env, runtimeBin.absolutePath,
+                driver?.dir?.absolutePath ?: "", driver?.libraryName ?: "")
         }.onFailure {
             Toast.makeText(this, "Java probe failed to start: $it", Toast.LENGTH_LONG).show()
             return
