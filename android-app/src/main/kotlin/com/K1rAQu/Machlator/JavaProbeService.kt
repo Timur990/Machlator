@@ -303,7 +303,7 @@ class JavaProbeService : Service() {
                         val hasExplicitClassPath = targetArgs.take(launcherMainIndex).any {
                             it == "-cp" || it == "-classpath" || it == "--class-path"
                         }
-                        val runtimeHome = File(targetExe).parentFile?.parentFile
+                        val runtimeHome = File(exePath).parentFile?.parentFile
                         val launcherJar = runtimeHome?.let { File(it, "lib/launcher.jar") }
                         if (!hasExplicitClassPath && launcherJar?.isFile == true) {
                             val argsWithLauncher = targetArgs.toMutableList()
