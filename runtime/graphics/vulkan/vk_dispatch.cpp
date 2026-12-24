@@ -34,6 +34,16 @@ const char* library_of(const void* fn) {
     return slash ? slash + 1 : info.dli_fname;
 }
 
+// Core names promoted from KHR extensions in Vulkan 1.2. Drivers that report a 1.1 physical device (Adreno on
+// Android 14) expose only the KHR spelling through vkGetDeviceProcAddr: the loader's core trampoline then jumps to
+// a null dispatch slot. Resolve the KHR entry point instead and call it directly.
+const char* promoted_alias(const char* name) {
+    if (std::strcmp(name, "vkGetBufferDeviceAddress") == 0) return "vkGetBufferDeviceAddressKHR";
+    if (std::strcmp(name, "vkCmdDrawIndirectCount") == 0) return "vkCmdDrawIndirectCountKHR";
+    if (std::strcmp(name, "vkCmdDrawIndexedIndirectCount") == 0) return "vkCmdDrawIndexedIndirectCountKHR";
+    return nullptr;
+}
+
 // pipeline_destroys()
 std::atomic<uint64_t> g_pipes_destroyed{0};
 std::atomic<int64_t> g_pipe_destroyed_ns{0};
@@ -86,14 +96,28 @@ void load_vulkan_device_functions(VkDevice device) {
     // resolves its own tables from vkGetInstanceProcAddr and never see these pointers.
     unsigned resolved = 0, moved = 0, kept = 0;
 #define MLR_VK_DEVICE(name)                                                                                    \
-    if (auto fn = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name))) {                          \
-        if (fn != name) ++moved;                                                                               \
-        name = fn;                                                                                             \
-        ++resolved;                                                                                            \
-    } else {                                                                                                   \
-        ++kept;                                                                                                \
-        MLR_LOGW(kTag, "Vulkan dispatch: vkGetDeviceProcAddr(%s) = NULL, keeping the loader's %p", #name,      \
-                 reinterpret_cast<const void*>(name));                                                         \
+    {                                                                                                          \
+        auto fn = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name));                            \
+        const char* via = #name;                                                                               \
+        if (!fn) {                                                                                             \
+            if (const char* alias = promoted_alias(#name)) {                                                   \
+                fn = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, alias));                         \
+                if (fn) via = alias;                                                                           \
+            }                                                                                                  \
+        }                                                                                                      \
+        if (fn) {                                                                                              \
+            if (fn != name) ++moved;                                                                           \
+            name = fn;                                                                                         \
+            ++resolved;                                                                                        \
+            if (std::strcmp(via, #name) != 0) {                                                                \
+                MLR_LOGI(kTag, "Vulkan dispatch: %s = NULL, resolved as %s (%p)", #name, via,                  \
+                         reinterpret_cast<const void*>(fn));                                                   \
+            }                                                                                                  \
+        } else {                                                                                               \
+            ++kept;                                                                                            \
+            MLR_LOGW(kTag, "Vulkan dispatch: vkGetDeviceProcAddr(%s) = NULL, keeping the loader's %p", #name,  \
+                     reinterpret_cast<const void*>(name));                                                     \
+        }                                                                                                      \
     }
     MLR_VK_DEVICE_FUNCTIONS(MLR_VK_DEVICE)
 #undef MLR_VK_DEVICE
