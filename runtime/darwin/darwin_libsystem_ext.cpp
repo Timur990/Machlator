@@ -2720,7 +2720,8 @@ std::vector<std::string> string_list(char* const* list) {
 int exec_in_fork_child(const char* what, const char* path, int err) {
     if (err != 0) {
         MLR_LOGW(kTag, "%s('%s') in the child's part of fork: the program is not started (Darwin errno %d), the call "
-                 "returns -1 as a failed exec does", what, path ? path : "(null)", err);
+                 "returns -1 as a failed exec does; the child's part then exits and fork() in the parent reports "
+                 "-1/EAGAIN", what, path ? path : "(null)", err);
         set_err(err);
         return -1;
     }
@@ -2814,7 +2815,8 @@ int fork_impl() {
     const int r = fork_in_place::begin(pid);
     if (r < 0) {
         if (r == fork_in_place::kNothingStarted) {
-            MLR_LOGI(kTag, "fork(): no program was started, so there is no child: -1 (EAGAIN) in the parent");
+            MLR_LOGI(kTag, "fork(): no program was started, so there is no child: -1 (EAGAIN) in the parent (the child's "
+                     "exec/posix_spawn was refused; see the spawn/exec warning just above)");
         } else {
             MLR_LOGW(kTag, "fork(): not possible now (another fork is in its child's part, or the caller's frames "
                      "cannot be followed): -1 (EAGAIN)");

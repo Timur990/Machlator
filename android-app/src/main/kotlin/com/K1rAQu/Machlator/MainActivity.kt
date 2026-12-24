@@ -123,6 +123,12 @@ class MainActivity : Activity(), TurnedScreen {
         val root = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
         pageRoot = root
         root.addView(page.view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        // Temporary stage-1 probe button (java -version in its own process). Remove once the probe has been verified.
+        root.addView(ui.primary("PROBE java -version") { startJavaProbe() },
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL).apply {
+                rightMargin = dp(8)
+            })
         // targetSdk 35 draws edge-to-edge. The status bar is hidden and the screen runs under the camera cut-out (the
         // player's wish): the navigation bar is kept clear, and the page makes room for the keyboard.
         root.setOnApplyWindowInsetsListener { v, insets ->
@@ -457,6 +463,28 @@ class MainActivity : Activity(), TurnedScreen {
 
     /** The game's folder: the library entry's (another folder = add the game again in the library). */
     private fun gameRootPath(): String = game.dataRoot.trim()
+
+    /**
+     * Temporary stage-1 probe: starts `runtime/bin/java -version` in the ":probe" service (its own process) through
+     * the same loader as a game. The log path is shown in the toast; stdout/stderr and the exit code go to that log.
+     */
+    private fun startJavaProbe() {
+        val data = setup.dataDir()
+        val cristalix = File(data, "home/Library/Application Support/cristalix")
+        val runtimeBin = File(cristalix, "runtime/bin")
+        val java = File(runtimeBin, "java")
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val logFile = File(LogStorage.getLogsDir(this), "java_probe_${stamp}.log")
+        val env = arrayOf("C7X_BOOTSTRAPPER=" + File(cristalix, "bin/CristalixLauncher").absolutePath)
+        runCatching {
+            JavaProbeService.start(this, gameRootPath(), data.absolutePath, logFile.absolutePath, java.absolutePath,
+                arrayOf("-version"), env, runtimeBin.absolutePath)
+        }.onFailure {
+            Toast.makeText(this, "Java probe failed to start: $it", Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this, "Java probe started: ${logFile.absolutePath}", Toast.LENGTH_LONG).show()
+    }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 

@@ -1679,9 +1679,19 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv)
         if (argv.size() > 1) args.assign(argv.begin() + 1, argv.end());
     }
     struct stat st {};
-    if (::stat(target.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) target = bundle_main_program(target);
-    if (target.empty() || bundle_of_executable(target).empty()) {
-        MLR_LOGW(kTag, "spawn: '%s' is not the program of an .app bundle: not started (ENOEXEC)", target.c_str());
+    const bool asked_dir = !target.empty() && ::stat(target.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    if (asked_dir) target = bundle_main_program(target);
+    const std::string own_bundle = target.empty() ? std::string() : bundle_of_executable(target);
+    if (target.empty() || own_bundle.empty()) {
+        struct stat target_st {};
+        const bool target_exists = !target.empty() && ::stat(target.c_str(), &target_st) == 0;
+        MLR_LOGW(kTag, "spawn: '%s' is not the program of an .app bundle: not started (ENOEXEC; the fork/exec child "
+                 "then exits and fork reports -1/EAGAIN). cwd='%s', asked='%s', target_exists=%s, target_mode=0%o, "
+                 "bundle_of_executable='%s'. A second Mach-O program cannot run beside the game in this process; only "
+                 "the main program of an .app bundle is handed to the launcher (%s/machlator_relaunch)",
+                 target.c_str(), here.c_str(), host.c_str(), target_exists ? "yes" : "no",
+                 target_exists ? static_cast<unsigned>(target_st.st_mode & 07777) : 0u, own_bundle.c_str(),
+                 g_crash_dump_dir[0] ? g_crash_dump_dir : "<no log folder>");
         return darwin::kDarwinENOEXEC;
     }
     vfs::ensure_file(target);
