@@ -218,7 +218,7 @@ class JavaProbeService : Service() {
                         val javaPath = File(jreFolder, "bin/java")
                         targetExe = javaPath.absolutePath
                         targetArgs = if (argv.isEmpty()) arrayOf("-version") else argv
-                        targetCwd = File(jreFolder, "bin").absolutePath
+                        targetCwd = cwd.ifEmpty { File(jreFolder, "bin").absolutePath }
                         dyldLibPath = listOf(
                             File(jreFolder, "lib"),
                             File(jreFolder, "lib/server")

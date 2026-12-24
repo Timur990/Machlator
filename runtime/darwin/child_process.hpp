@@ -8,6 +8,10 @@
 // exit/signal wait-status encoding, and signal routing for virtual children.
 
 #include <atomic>
+#include <chrono>
+#include <csignal>
+#include <thread>
+#include <unistd.h>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -39,6 +43,15 @@ inline int encode_darwin_status(int exit_code, int term_signal) {
 
 using KillHandlerFn = bool (*)(int pid, int darwin_sig);
 
+// Qt (forkfd) learns that a child ended from SIGCHLD. The delay lets fork() return in the
+// parent first, so that the parent has already stored the pid.
+inline void notify_parent_later() {
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        ::kill(::getpid(), SIGCHLD);
+    }).detach();
+}
+
 class Registry {
 public:
     int allocate_pid() { return next_pid_.fetch_add(1, std::memory_order_relaxed); }
@@ -68,6 +81,7 @@ public:
             entries_[pid] = std::move(e);
         }
         cv_.notify_all();
+        notify_parent_later();
     }
 
     // Returns true if the PID existed and transitioned to exited.
@@ -83,7 +97,10 @@ public:
                 updated = true;
             }
         }
-        if (updated) cv_.notify_all();
+        if (updated) {
+            cv_.notify_all();
+            notify_parent_later();
+        }
         return updated;
     }
 
@@ -105,6 +122,21 @@ public:
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = entries_.find(pid);
         return it != entries_.end() && !it->second.exited;
+    }
+
+    // For waitid: looks without reaping. >0 = an exited child, 0 = only running ones, -1 = none.
+    int peek(int pid, int& exit_code, int& term_signal) const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        bool any = false;
+        for (const auto& [id, e] : entries_) {
+            if (pid > 0 && id != pid) continue;
+            any = true;
+            if (!e.exited) continue;
+            exit_code = e.exit_code;
+            term_signal = e.term_signal;
+            return id;
+        }
+        return any ? 0 : -1;
     }
 
     // POSIX/Darwin waitpid semantics for virtual children:

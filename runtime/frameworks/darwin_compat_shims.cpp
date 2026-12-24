@@ -392,9 +392,31 @@ int compat_tc_enotty(int, void*) {
     set_errno_darwin(darwin::kDarwinENOTTY);
     return -1;
 }
-int compat_waitid(int, int, void*, int) {
-    set_errno_darwin(darwin::kDarwinECHILD);
-    return -1;
+// Darwin: P_ALL 0, P_PID 1; WNOHANG 1, WNOWAIT 0x20; CLD_EXITED 1, CLD_KILLED 2; SIGCHLD 20.
+int compat_waitid(int idtype, int id, void* info, int options) {
+    struct DarwinSiginfo { int signo, err, code, pid; unsigned uid; int status; char rest[80]; };
+    auto& reg = darwin::child_process::registry();
+    const int want = idtype == 1 ? id : -1;
+    int code = 0, sig = 0, pid = 0;
+    while ((pid = reg.peek(want, code, sig)) == 0 && !(options & 0x1)) usleep(10000);
+    if (pid < 0) {
+        set_errno_darwin(darwin::kDarwinECHILD);
+        return -1;
+    }
+    auto* out = static_cast<DarwinSiginfo*>(info);
+    if (out) std::memset(out, 0, sizeof(*out));
+    if (pid == 0) return 0;
+    if (out) {
+        out->signo = 20;
+        out->pid = pid;
+        out->code = sig ? 2 : 1;
+        out->status = sig ? sig : (code & 0xFF);
+    }
+    if (!(options & 0x20)) {
+        int err = 0;
+        reg.wait_for(pid, nullptr, 0x1, err);
+    }
+    return 0;
 }
 
 // posix_spawn: the one path of libSystem's (darwin::spawn_program): another Mac program is started after this one ends,

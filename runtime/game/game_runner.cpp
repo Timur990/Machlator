@@ -1701,7 +1701,11 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv,
         vfs::ensure_file(target);
         const ProgramKind kind = target.empty() ? ProgramKind::kMissing : probe_program(target);
         ChildSpawnSinkFn sink = g_child_spawn_sink.load(std::memory_order_acquire);
-        if (kind == ProgramKind::kArm64 && sink != nullptr) {
+        // An x86_64 "java" goes to the child too: JavaProbeService runs the imported ARM64 JRE
+        // in its place, or refuses with EBADARCH when there is none.
+        const bool java = target.size() >= 5 && target.compare(target.size() - 5, 5, "/java") == 0;
+        const bool take = kind == ProgramKind::kArm64 || (java && kind == ProgramKind::kOtherCpu);
+        if (take && sink != nullptr) {
             ChildSpawnRequest req;
             req.virtual_pid = child_pid;
             req.exe_path = target;
@@ -1725,7 +1729,7 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv,
                 darwin::child_process::registry().remove(child_pid);
                 return darwin::kDarwinEIO;
             }
-            MLR_LOGI(kTag, "spawn: started standalone ARM64 Mach-O '%s' in separate Android child process "
+            MLR_LOGI(kTag, "spawn: started '%s' in separate Android child process "
                      "(virtual pid=%d, no_vulkan=1, args=%zu, env=%zu, log='%s')",
                      target.c_str(), child_pid, req.argv.size(), req.envp.size(), req.log_path.c_str());
             return 0;
