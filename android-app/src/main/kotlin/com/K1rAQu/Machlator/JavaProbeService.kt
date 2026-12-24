@@ -224,7 +224,7 @@ class JavaProbeService : Service() {
                     }
 
                     // Acknowledge only after the service connected and stdio descriptors were installed.
-                    ipcSock.outputStream.write("READY\\n".toByteArray(Charsets.UTF_8))
+                    ipcSock.outputStream.write("READY\n".toByteArray(Charsets.UTF_8))
                     ipcSock.outputStream.flush()
                     append(logPath, "ipc: READY sent after stdio setup")
                     Log.i(TAG, "CHILD_READY virtualPid=$childPid")
