@@ -275,7 +275,7 @@ object MachlatorJni {
                 android.util.Log.e("MLR_CHILD", "Timed out waiting for :probe READY pid=$virtualPid")
                 childSockets[virtualPid]?.let { sock ->
                     runCatching {
-                        sock.outputStream.write("KILL 9\\n".toByteArray(Charsets.UTF_8))
+                        sock.outputStream.write("KILL 9\n".toByteArray(Charsets.UTF_8))
                         sock.outputStream.flush()
                     }
                 }
