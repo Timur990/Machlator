@@ -168,7 +168,8 @@ object MachlatorJni {
         }
 
         // Start watcher thread before launching service so :probe can connect immediately.
-        val ready = java.util.concurrent.CountDownLatch(1)
+        val watcherReady = java.util.concurrent.CountDownLatch(1)
+        val childReady = java.util.concurrent.CountDownLatch(1)
         Thread({
             var conn: android.net.LocalSocket? = null
             var reported = false
@@ -184,7 +185,7 @@ object MachlatorJni {
                     }
                 }, CHILD_CONNECT_TIMEOUT_MS.toLong())
 
-                ready.countDown()
+                watcherReady.countDown()
                 conn = server.accept()
                 connected.set(true)
                 timer.cancel()
@@ -214,6 +215,10 @@ object MachlatorJni {
                 while (true) {
                     val line = reader.readLine() ?: break
                     when {
+                        line == "READY" -> {
+                            android.util.Log.i("MLR_CHILD", "Child service READY pid=$virtualPid")
+                            childReady.countDown()
+                        }
                         line.startsWith("EXIT ") -> {
                             val code = line.removePrefix("EXIT ").trim().toIntOrNull() ?: -1
                             nativeNotifyChildExit(virtualPid, code, 0)
@@ -231,7 +236,8 @@ object MachlatorJni {
             } catch (e: Exception) {
                 android.util.Log.w("MLR_CHILD", "IPC watcher ended for pid=$virtualPid: $e")
             } finally {
-                ready.countDown()
+                watcherReady.countDown()
+                childReady.countDown()
                 childSockets.remove(virtualPid)
                 runCatching { conn?.close() }
                 runCatching { server.close() }
@@ -242,7 +248,11 @@ object MachlatorJni {
             }
         }, "mlr-child-watch-$virtualPid").start()
 
-        runCatching { ready.await(1, java.util.concurrent.TimeUnit.SECONDS) }
+        if (!watcherReady.await(1, java.util.concurrent.TimeUnit.SECONDS)) {
+            android.util.Log.e("MLR_CHILD", "IPC watcher failed to become ready pid=$virtualPid")
+            runCatching { server.close() }
+            return false
+        }
 
         return try {
             JavaProbeService.startChild(
@@ -261,6 +271,16 @@ object MachlatorJni {
                 noVulkan = noVulkan,
                 jreFolder = childJreFolder,
             )
+            if (!childReady.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                android.util.Log.e("MLR_CHILD", "Timed out waiting for :probe READY pid=$virtualPid")
+                childSockets[virtualPid]?.let { sock ->
+                    runCatching {
+                        sock.outputStream.write("KILL 9\\n".toByteArray(Charsets.UTF_8))
+                        sock.outputStream.flush()
+                    }
+                }
+                return false
+            }
             true
         } catch (e: Exception) {
             android.util.Log.e("MLR_CHILD", "Failed to start JavaProbeService for pid=$virtualPid: $e")
