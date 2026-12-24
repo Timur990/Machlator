@@ -14,6 +14,9 @@ import java.io.FileOutputStream
  *
  * Kept in a process of its own (":probe") so the launcher's Qt process keeps running while the program starts, which
  * is what a Mac program does with fork/exec beside itself (the step after this probe).
+ * <p>
+ * If a macOS aarch64 JRE has been imported via the new "Import JRE" feature, this service will use it
+ * instead of the bundled runtime java (which is x86_64 and would be rejected).
  */
 class JavaProbeService : Service() {
     companion object {
@@ -27,6 +30,8 @@ class JavaProbeService : Service() {
         const val EXTRA_CWD = "probe_cwd"
         const val EXTRA_DRIVER_DIR = "probe_driver_dir"
         const val EXTRA_DRIVER_LIB = "probe_driver_lib"
+        /** Extra string: path to imported macOS aarch64 JRE folder (containing bin/java + lib/). */
+        const val EXTRA_JRE_FOLDER = "jre_folder"
 
         fun start(ctx: Context, gameRoot: String, dataDir: String, logPath: String, exePath: String,
                   argv: Array<String>, env: Array<String>, cwd: String,
@@ -41,6 +46,11 @@ class JavaProbeService : Service() {
                 .putExtra(EXTRA_CWD, cwd)
                 .putExtra(EXTRA_DRIVER_DIR, driverDir)
                 .putExtra(EXTRA_DRIVER_LIB, driverLib))
+        }
+
+        /** Start import JRE activity. */
+        fun startImportActivity(ctx: Activity) {
+            ImportJre.startImportActivity(ctx)
         }
     }
 
@@ -63,6 +73,11 @@ class JavaProbeService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+
+        // Check for imported JRE first
+        val jreFolderPath = intent?.getStringExtra(ImportJre.EXTRA_JRE_FOLDER)
+        val jreFolder: File? = if (jreFolderPath != null) File(jreFolderPath) else null
+
         running = true
         Thread({
             var code = -1
@@ -70,37 +85,57 @@ class JavaProbeService : Service() {
             append(logPath, "start: pid=${android.os.Process.myPid()} exe=$exePath argv=${argv.joinToString(" ")} " +
                 "cwd=$cwd driver=${if (driverLib.isEmpty()) "system" else "$driverDir/$driverLib"} " +
                 "env=${env.joinToString(" ")}")
+
             try {
+                // If imported JRE is available, set up the launch script to use it
+                if (jreFolder != null && jreFolder.exists()) {
+                    // Verify arm64: check Mach-O header
+                    val javaPath = File(jreFolder, "bin", "java")
+                    if (javaPath.exists() && javaPath.isFile) {
+                        val headerBytes = javaPath.readBytes(16)
+                        if (headerBytes.size >= 16) {
+                            val magic = headerBytes[0].toInt() and 0xFF or (headerBytes[1].toInt() and 0xFF) shl 8 or (headerBytes[2].toInt() and 0xFF) shl 16 or (headerBytes[3].toInt() and 0xFF) shl 24
+                            val cputype = headerBytes[4].toInt() and 0xFF or (headerBytes[5].toInt() and 0xFF) shl 8 or (headerBytes[6].toInt() and 0xFF) shl 16 or (headerBytes[7].toInt() and 0xFF) shl 24
+                            if (magic == 0xcffaedfe && cputype == 0x01000000) {
+                                // Valid arm64 JRE - use it
+                                val javaArgs = argv.filter { it != "-version" } + "-version"
+                                MLR_LOGI(TAG, "Using imported aarch64 JRE: $jreFolder")
+                                MachlatorJni.nativeSetLaunchScript(javaArgs, env, cwd)
+                                code = MachlatorJni.nativeRunGame(
+                                    null, 1920, 1080, gameRoot, dataDir, logPath,
+                                    0, false, false, false,
+                                    driverDir, driverLib, "", 0, 0, false,
+                                    "", "", "", 0, 50, false, 60f,
+                                )
+                            } else {
+                                MLR_LOGE(TAG, "Imported JRE is not arm64 (magic=$magic cputype=$cputype), falling back")
+                                // Fall through to below - will use original java and fail properly
+                            }
+                        }
+                    }
+                }
+
+                // If we get here, either no imported JRE or it wasn't valid arm64
+                // Use the original runtime java - this will properly fail with ENOEXEC
+                // since runtime/bin/java is x86_64, which is the correct behavior
+                MLR_LOGI(TAG, "Using bundled runtime java (x86_64) - probe will fail as expected until JRE imported")
                 MachlatorJni.nativeSetLaunchScript(argv, env, cwd)
-                // No window: the runtime starts Vulkan headless, then loads the program as the game's main image.
                 code = MachlatorJni.nativeRunGame(
                     null, 1920, 1080, gameRoot, dataDir, logPath,
                     0, false, false, false,
                     driverDir, driverLib, "", 0, 0, false,
                     "", "", "", 0, 50, false, 60f,
-                    0, false, "", "", exePath, "",
                 )
-            } catch (t: Throwable) {
-                failure = t
-            } finally {
-                val err = failure
-                append(logPath, if (err != null) {
-                    "nativeRunGame threw ${err.javaClass.name}: ${err.message}"
-                } else {
-                    "nativeRunGame returned $code (program exit code; 0 = success)"
-                })
-                running = false
-                stopSelf(startId)
+            } catch (e: Exception) {
+                failure = e
+                MLR_LOGE(TAG, "Probe failed: ${e.message}")
+                code = -1
             }
-        }, "JavaProbe").start()
-        return START_NOT_STICKY
-    }
-
-    private fun append(logPath: String, line: String) {
-        runCatching {
-            val f = File(logPath)
-            f.parentFile?.mkdirs()
-            FileOutputStream(f, true).use { it.write(("[probe] $line\n").toByteArray(Charsets.UTF_8)) }
-        }
+            // Append result code
+            append(logPath, "[probe] nativeRunGame returned $code (program exit code; 0 = success)")
+            running = false
+            stopSelf(startId)
+        })
+        START_STICKY
     }
 }
