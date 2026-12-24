@@ -1,5 +1,9 @@
 name: build-test
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'fix/**'
 jobs:
   apk:
     runs-on: ubuntu-latest
