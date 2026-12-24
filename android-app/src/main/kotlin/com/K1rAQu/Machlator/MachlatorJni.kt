@@ -273,19 +273,37 @@ object MachlatorJni {
     @JvmStatic
     fun killChild(virtualPid: Int, darwinSig: Int): Boolean {
         val sock = childSockets[virtualPid]
+        android.util.Log.w("MLR_CHILD_KILL",
+            "REQUEST pid=$virtualPid signal=$darwinSig socketPresent=${sock != null} thread=${Thread.currentThread().name}")
+        android.util.Log.w("MLR_CHILD_KILL",
+            "CALLER " + Throwable().stackTrace.take(15).joinToString(" <- "))
+
         if (sock != null) {
             val sent = runCatching {
                 sock.outputStream.write("KILL $darwinSig\n".toByteArray(Charsets.UTF_8))
                 sock.outputStream.flush()
                 true
+            }.onFailure {
+                android.util.Log.e("MLR_CHILD_KILL", "SOCKET_SEND_FAILED pid=$virtualPid", it)
             }.getOrDefault(false)
+            android.util.Log.w("MLR_CHILD_KILL", "SOCKET_SEND_RESULT pid=$virtualPid sent=$sent")
             if (sent) return true
         }
-        val ctx = childContext ?: return false
-        return runCatching {
+
+        val ctx = childContext ?: run {
+            android.util.Log.e("MLR_CHILD_KILL", "NO_CONTEXT pid=$virtualPid")
+            return false
+        }
+
+        val result = runCatching {
             JavaProbeService.killChild(ctx, virtualPid, darwinSig)
             true
+        }.onFailure {
+            android.util.Log.e("MLR_CHILD_KILL", "FALLBACK_FAILED pid=$virtualPid", it)
         }.getOrDefault(false)
+
+        android.util.Log.w("MLR_CHILD_KILL", "FALLBACK_RESULT pid=$virtualPid result=$result")
+        return result
     }
 
     @JvmStatic
