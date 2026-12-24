@@ -202,9 +202,9 @@ class JavaProbeService : Service() {
                             ?: throw IllegalStateException("STDIO record had no passed file descriptors")
                         if (fds.size < 3) throw IllegalStateException("STDIO expected 3 descriptors, got ${fds.size}")
                         try {
-                            android.system.Os.dup2(fds[0], java.io.FileDescriptor.`in`)
-                            android.system.Os.dup2(fds[1], java.io.FileDescriptor.out)
-                            android.system.Os.dup2(fds[2], java.io.FileDescriptor.err)
+                            android.system.Os.dup2(fds[0], 0)
+                            android.system.Os.dup2(fds[1], 1)
+                            android.system.Os.dup2(fds[2], 2)
                             append(logPath, "stdio: inherited stdin/stdout/stderr via LocalSocket SCM_RIGHTS")
                         } finally {
                             fds.forEach { runCatching { android.system.Os.close(it) } }
