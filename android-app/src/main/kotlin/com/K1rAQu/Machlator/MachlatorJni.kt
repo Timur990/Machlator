@@ -154,6 +154,9 @@ object MachlatorJni {
         driverDir: String,
         driverLib: String,
         noVulkan: Boolean,
+        stdinFd: Int,
+        stdoutFd: Int,
+        stderrFd: Int,
     ): Boolean {
         val ctx = childContext ?: return false
         val socketName = "machlator_child_${android.os.Process.myPid()}_$virtualPid"
@@ -185,8 +188,28 @@ object MachlatorJni {
                 conn = server.accept()
                 connected.set(true)
                 timer.cancel()
-                childSockets[virtualPid] = conn
 
+                // Pass the fork child's stdio pipe ends into :probe using Unix-domain SCM_RIGHTS.
+                // The descriptor numbers themselves are process-local and must never be sent as integers alone.
+                try {
+                    val owned = intArrayOf(stdinFd, stdoutFd, stderrFd).map {
+                        android.os.ParcelFileDescriptor.fromFd(it)
+                    }
+                    try {
+                        conn.setFileDescriptorsForSend(owned.map { it.fileDescriptor }.toTypedArray())
+                        conn.outputStream.write("STDIO\n".toByteArray(Charsets.UTF_8))
+                        conn.outputStream.flush()
+                        conn.setFileDescriptorsForSend(null)
+                    } finally {
+                        owned.forEach { runCatching { it.close() } }
+                    }
+                } catch (e: Exception) {
+                    android.util.Log.e("MLR_CHILD", "stdio FD transfer failed for pid=$virtualPid: $e")
+                    conn.outputStream.write("STDIO_NONE\n".toByteArray(Charsets.UTF_8))
+                    conn.outputStream.flush()
+                }
+
+                childSockets[virtualPid] = conn
                 val reader = conn.inputStream.bufferedReader(Charsets.UTF_8)
                 while (true) {
                     val line = reader.readLine() ?: break

@@ -1,5 +1,6 @@
 #include "child_process.hpp"
 #include "darwin_crt.hpp"
+#include "fork_in_place.hpp"
 #include "cold_memory.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_libsystem_ext.hpp"
@@ -1042,9 +1043,10 @@ int close_unless_fork_child(int fd) {
 }
 int dup2_unless_fork_child(int from, int to) {
     if (in_fork_child()) {
+        fork_in_place::note_dup2(from, to);
         static std::atomic<uint32_t> n{0};
         if (n.fetch_add(1, std::memory_order_relaxed) < 16) {
-            MLR_LOGI("MLR_CRT", "dup2(%d -> %d) in fork child ignored (fd forwarding not implemented)", from, to);
+            MLR_LOGI("MLR_CRT", "dup2(%d -> %d) in fork child recorded for child stdio forwarding", from, to);
         }
         return to;
     }

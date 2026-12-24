@@ -61,6 +61,7 @@
 #include "../darwin/playfab_party_stub.hpp"
 #include "../darwin/darwin_crt.hpp"
 #include "../darwin/darwin_libsystem_ext.hpp"
+#include "../darwin/fork_in_place.hpp"
 #include "../darwin/darwin_sync.hpp"
 #include "../darwin/libcxx_bridge.hpp"
 #include "../darwin/thread_placement.hpp"
@@ -1712,6 +1713,15 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv,
             req.argv = args;
             req.envp = envp;
             req.cwd = here;
+            if (darwin::in_fork_child()) {
+                req.stdin_fd = machlator::fork_in_place::state().stdio_fds[0];
+                req.stdout_fd = machlator::fork_in_place::state().stdio_fds[1];
+                req.stderr_fd = machlator::fork_in_place::state().stdio_fds[2];
+            } else {
+                req.stdin_fd = 0;
+                req.stdout_fd = 1;
+                req.stderr_fd = 2;
+            }
             req.no_vulkan = true;
             {
                 std::lock_guard<std::mutex> lk(g_child_cfg_mtx);

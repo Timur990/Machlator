@@ -384,7 +384,8 @@ bool child_spawn_through_launcher(const machlator::game::ChildSpawnRequest& req)
         if (exe && argv && envp && cwd && game_root && data_dir && log_path && drv_dir && drv_lib) {
             jboolean res = env->CallStaticBooleanMethod(
                 g_jni_class, g_child_spawn, static_cast<jint>(req.virtual_pid), exe, argv, envp, cwd,
-                game_root, data_dir, log_path, drv_dir, drv_lib, static_cast<jboolean>(req.no_vulkan ? JNI_TRUE : JNI_FALSE));
+                game_root, data_dir, log_path, drv_dir, drv_lib, static_cast<jboolean>(req.no_vulkan ? JNI_TRUE : JNI_FALSE),
+                static_cast<jint>(req.stdin_fd), static_cast<jint>(req.stdout_fd), static_cast<jint>(req.stderr_fd));
             if (env->ExceptionCheck()) {
                 const std::string exc = take_jni_exception(env);
                 MLR_LOGW("MLR_RUN", "spawnChild: exception: %s", exc.c_str());
@@ -836,7 +837,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetChildSpawnSink(JNIEnv* env, jcla
         g_child_spawn = env->GetStaticMethodID(
             g_jni_class, "spawnChild",
             "(ILjava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;"
-            "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z");
+            "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZIII)Z");
     }
     if (!g_child_kill) {
         g_child_kill = env->GetStaticMethodID(g_jni_class, "killChild", "(II)Z");

@@ -46,6 +46,8 @@ struct State {
     size_t size = 0;
     std::vector<uint8_t> kept;
     int child_pid = 0;
+    // Child-side stdio mapping. dup2 is recorded here because fork is emulated in-place.
+    int stdio_fds[3] = {0, 1, 2};
     int result = 0;             // what begin() returns the second time
     int64_t began_ns = 0;
 };
@@ -104,6 +106,9 @@ inline constexpr int kNothingStarted = -2;
     s.size = hi - lo;
     s.kept.resize(s.size);
     s.child_pid = child_pid;
+    s.stdio_fds[0] = 0;
+    s.stdio_fds[1] = 1;
+    s.stdio_fds[2] = 2;
     s.began_ns = now_ns();
     // After the second return nothing of this frame but what the prologue saved is used: the result is the state's.
     if (setjmp(s.back) != 0) return state().result;
@@ -114,6 +119,17 @@ inline constexpr int kNothingStarted = -2;
 
 // Whether the calling thread is in the child's part of a fork: begin() returned 0 in it, the function that called
 // fork has not returned since, and the time limit has not passed.
+// Record the file-description source that a real fork-child dup2 would install. Resolve chains such as
+// dup2(pipe_out, 1); dup2(1, 2), while leaving the live parent descriptor table untouched.
+inline void note_dup2(int from, int to) {
+    State& s = state();
+    int source = from;
+    for (int i = 0; i < 3; ++i) {
+        if (from == i) { source = s.stdio_fds[i]; break; }
+    }
+    if (to >= 0 && to <= 2) s.stdio_fds[to] = source;
+}
+
 inline bool in_child() {
     State& s = state();
     const long in = s.tid.load(std::memory_order_relaxed);

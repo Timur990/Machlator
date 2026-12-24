@@ -240,6 +240,10 @@ struct ChildSpawnRequest {
     std::string game_root;
     std::string data_dir;
     std::string log_path;
+    // Host descriptor numbers for the child's stdin/stdout/stderr, captured from fork-child dup2 actions.
+    int stdin_fd = 0;
+    int stdout_fd = 1;
+    int stderr_fd = 2;
     std::string vk_driver_dir;
     std::string vk_driver_lib;
     bool no_vulkan = true;

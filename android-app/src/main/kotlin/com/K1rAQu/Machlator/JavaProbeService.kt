@@ -184,6 +184,39 @@ class JavaProbeService : Service() {
                     ipcSock = LocalSocket().also { sock ->
                         sock.connect(LocalSocketAddress(ipcSocketName, LocalSocketAddress.Namespace.ABSTRACT))
                     }
+                    // SCM_RIGHTS descriptors belong to the recvmsg that receives the first byte.
+                    // Fetch them immediately, before another InputStream read can replace that ancillary data.
+                    val ipcInput = ipcSock.inputStream
+                    val firstByte = ipcInput.read()
+                    if (firstByte < 0) throw java.io.EOFException("Child IPC closed before stdio preamble")
+                    val received = ipcSock.ancillaryFileDescriptors
+                    val marker = StringBuilder().append(firstByte.toChar())
+                    while (marker.length < 32 && marker[marker.length - 1] != '\n') {
+                        val b = ipcInput.read()
+                        if (b < 0) break
+                        marker.append(b.toChar())
+                    }
+                    val preamble = marker.toString().trimEnd('\n', '\r')
+                    if (preamble == "STDIO") {
+                        val fds = received
+                            ?: throw IllegalStateException("STDIO record had no passed file descriptors")
+                        if (fds.size < 3) throw IllegalStateException("STDIO expected 3 descriptors, got ${fds.size}")
+                        try {
+                            android.system.Os.dup2(fds[0], java.io.FileDescriptor.`in`)
+                            android.system.Os.dup2(fds[1], java.io.FileDescriptor.out)
+                            android.system.Os.dup2(fds[2], java.io.FileDescriptor.err)
+                            append(logPath, "stdio: inherited stdin/stdout/stderr via LocalSocket SCM_RIGHTS")
+                        } finally {
+                            fds.forEach { runCatching { android.system.Os.close(it) } }
+                        }
+                    } else if (preamble == "STDIO_NONE") {
+                        received?.forEach { runCatching { android.system.Os.close(it) } }
+                        append(logPath, "stdio: descriptor transfer unavailable; using service defaults")
+                    } else {
+                        received?.forEach { runCatching { android.system.Os.close(it) } }
+                        throw IllegalStateException("Unexpected child IPC preamble: $preamble")
+                    }
+
                     val cmdSock = ipcSock
                     Thread({
                         runCatching {
