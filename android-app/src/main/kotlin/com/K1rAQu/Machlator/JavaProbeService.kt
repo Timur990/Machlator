@@ -122,10 +122,16 @@ class JavaProbeService : Service() {
     @Volatile private var running = false
     @Volatile private var activeChildPid = 0
 
+    override fun onCreate() {
+        super.onCreate()
+        Log.i(TAG, "SERVICE_CREATED pid=${android.os.Process.myPid()}")
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action.orEmpty()
+        Log.i(TAG, "SERVICE_START action=$action startId=$startId pid=${android.os.Process.myPid()}")
         if (action == ACTION_KILL_CHILD) {
             val targetPid = intent?.getIntExtra(EXTRA_CHILD_PID, 0) ?: 0
             val sig = intent?.getIntExtra(EXTRA_KILL_SIG, 15) ?: 15
@@ -217,6 +223,12 @@ class JavaProbeService : Service() {
                         throw IllegalStateException("Unexpected child IPC preamble: $preamble")
                     }
 
+                    // Acknowledge only after the service connected and stdio descriptors were installed.
+                    ipcSock.outputStream.write("READY\\n".toByteArray(Charsets.UTF_8))
+                    ipcSock.outputStream.flush()
+                    append(logPath, "ipc: READY sent after stdio setup")
+                    Log.i(TAG, "CHILD_READY virtualPid=$childPid")
+
                     val cmdSock = ipcSock
                     Thread({
                         runCatching {
@@ -303,6 +315,7 @@ class JavaProbeService : Service() {
             } catch (t: Throwable) {
                 failure = t
                 Log.e(TAG, "Probe/child failed: ${t.message}", t)
+                if (logPath.isNotEmpty()) append(logPath, "EXCEPTION ${t.javaClass.name}: ${t.message}")
             } finally {
                 val err = failure
                 append(logPath, if (err != null) {
