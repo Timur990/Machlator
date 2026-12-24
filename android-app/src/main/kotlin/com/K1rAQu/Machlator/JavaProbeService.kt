@@ -6,7 +6,6 @@ import android.content.Intent
 import android.os.IBinder
 import android.util.Log
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 
 /**
@@ -14,11 +13,10 @@ import java.io.FileOutputStream
  * loader as a game (nativeRunGame with no window: Vulkan starts headless). Its stdout/stderr go to the log file,
  * and the program's return code is appended to the same log when nativeRunGame comes back.
  *
- * Kept in a process of its own (":probe") so the launcher's Qt process keeps running while the program starts, which
- * is what a Mac program does with fork/exec beside itself (the step after this probe).
- * <p>
- * If a macOS aarch64 JRE has been imported via the new "Import JRE" feature, this service will use it
- * instead of the bundled runtime java (which is x86_64 and would be rejected).
+ * Kept in a process of its own (":probe") so the launcher's process keeps running while the program starts.
+ *
+ * If [EXTRA_JRE_FOLDER] is passed, this service validates its JRE structure and ARM64 Mach-O binaries before running
+ * `<jreFolder>/bin/java`. An invalid imported JRE fails explicitly and is never silently replaced with another binary.
  */
 class JavaProbeService : Service() {
     companion object {
@@ -35,10 +33,20 @@ class JavaProbeService : Service() {
         /** Extra string: path to imported macOS aarch64 JRE folder (containing bin/java + lib/). */
         const val EXTRA_JRE_FOLDER = "jre_folder"
 
-        fun start(ctx: Context, gameRoot: String, dataDir: String, logPath: String, exePath: String,
-                  argv: Array<String>, env: Array<String>, cwd: String,
-                  driverDir: String, driverLib: String) {
-            ctx.startService(Intent(ctx, JavaProbeService::class.java)
+        fun start(
+            ctx: Context,
+            gameRoot: String,
+            dataDir: String,
+            logPath: String,
+            exePath: String,
+            argv: Array<String>,
+            env: Array<String>,
+            cwd: String,
+            driverDir: String,
+            driverLib: String,
+            jreFolder: String? = null,
+        ) {
+            val intent = Intent(ctx, JavaProbeService::class.java)
                 .putExtra(EXTRA_GAME_ROOT, gameRoot)
                 .putExtra(EXTRA_DATA_DIR, dataDir)
                 .putExtra(EXTRA_LOG_PATH, logPath)
@@ -47,7 +55,11 @@ class JavaProbeService : Service() {
                 .putExtra(EXTRA_ENV, env)
                 .putExtra(EXTRA_CWD, cwd)
                 .putExtra(EXTRA_DRIVER_DIR, driverDir)
-                .putExtra(EXTRA_DRIVER_LIB, driverLib))
+                .putExtra(EXTRA_DRIVER_LIB, driverLib)
+            if (!jreFolder.isNullOrEmpty()) {
+                intent.putExtra(EXTRA_JRE_FOLDER, jreFolder)
+            }
+            ctx.startService(intent)
         }
     }
 
@@ -71,7 +83,6 @@ class JavaProbeService : Service() {
             return START_NOT_STICKY
         }
 
-        // Check for imported JRE first
         val jreFolderPath = intent?.getStringExtra(EXTRA_JRE_FOLDER)
         val jreFolder: File? = if (!jreFolderPath.isNullOrEmpty()) File(jreFolderPath) else null
 
@@ -80,46 +91,43 @@ class JavaProbeService : Service() {
             var code = -1
             var failure: Throwable? = null
             append(logPath, "start: pid=${android.os.Process.myPid()} exe=$exePath argv=${argv.joinToString(" ")} " +
-                "cwd=$cwd driver=${if (driverLib.isEmpty()) "system" else "$driverDir/$driverLib"} " +
+                "cwd=$cwd jreFolder=${jreFolder?.absolutePath ?: "(none)"} " +
+                "driver=${if (driverLib.isEmpty()) "system" else "$driverDir/$driverLib"} " +
                 "env=${env.joinToString(" ")}")
 
             try {
                 var targetExe = exePath
                 var targetArgs = argv
+                var targetCwd = cwd
                 var shouldRun = true
 
                 if (jreFolder != null) {
-                    val javaPath = File(jreFolder, "bin/java")
-                    val header = if (javaPath.isFile) {
-                        FileInputStream(javaPath).use { input ->
-                            val buf = ByteArray(8)
-                            var read = 0
-                            while (read < buf.size) {
-                                val n = input.read(buf, read, buf.size - read)
-                                if (n <= 0) break
-                                read += n
-                            }
-                            if (read == buf.size) buf else null
-                        }
-                    } else {
-                        null
-                    }
-                    val arch = if (header != null) ImportJre.parseMachOHeader(header) else "missing"
-                    if (arch == "arm64") {
+                    val validation = ImportJre.validateJreFolder(jreFolder)
+                    if (validation.valid) {
+                        val javaPath = File(jreFolder, "bin/java")
                         targetExe = javaPath.absolutePath
-                        targetArgs = (argv.filter { it != "-version" } + "-version").toTypedArray()
-                        Log.i(TAG, "Using imported aarch64 JRE: $jreFolder")
-                        append(logPath, "using imported aarch64 JRE: $jreFolder")
+                        targetArgs = if (argv.isEmpty()) arrayOf("-version") else argv
+                        targetCwd = File(jreFolder, "bin").absolutePath
+                        val ver = validation.javaVersion ?: "unknown"
+                        val msg = "using imported aarch64 JRE: $jreFolder (version=$ver, jvm=${validation.jvmLibPath}, jli=${validation.jliLibPath ?: "missing"})"
+                        Log.i(TAG, msg)
+                        append(logPath, msg)
                     } else {
-                        val msg = "Imported JRE at $jreFolder is not a valid arm64 Mach-O (arch=$arch)"
+                        val msg = "ERROR: imported JRE at $jreFolder failed validation: ${validation.reason}"
                         Log.e(TAG, msg)
                         append(logPath, msg)
                         shouldRun = false
                     }
+                } else {
+                    val arch = if (exePath.isNotEmpty()) ImportJre.parseMachOFile(File(exePath)) else "missing"
+                    val msg = "using bundled runtime: $exePath (arch=$arch)"
+                    Log.i(TAG, msg)
+                    append(logPath, msg)
                 }
 
                 if (shouldRun) {
-                    MachlatorJni.nativeSetLaunchScript(targetArgs, env, cwd)
+                    append(logPath, "launch: targetExe=$targetExe targetArgs=${targetArgs.joinToString(" ")} targetCwd=$targetCwd")
+                    MachlatorJni.nativeSetLaunchScript(targetArgs, env, targetCwd)
                     code = MachlatorJni.nativeRunGame(
                         null, 1920, 1080, gameRoot, dataDir, logPath,
                         0, false, false, false,

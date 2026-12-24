@@ -1879,8 +1879,25 @@
     <string name="import_jre_title">Import macOS JRE</string>
     <string name="import_jre_message">Select a .tar.gz archive containing macOS aarch64 JRE</string>
     <string name="btn_import">Import</string>
+    <string name="btn_reimport">Re-import</string>
+    <string name="btn_delete_jre">Delete imported JRE</string>
     <string name="btn_cancel">Cancel</string>
     <string name="btn_select_file">Select .tar.gz file</string>
+    <string name="jre_btn_manage">Import JRE</string>
+    <string name="jre_status_none">No imported JRE (probe will use bundled runtime)</string>
+    <string name="jre_status_imported">Imported ARM64 JRE: %1$s</string>
+    <string name="jre_status_invalid">Imported JRE is invalid: %1$s</string>
+    <string name="jre_selected_file">Selected file: %1$s</string>
+    <string name="jre_importing">Importing JRE…</string>
+    <string name="jre_import_success">JRE imported successfully: %1$s</string>
+    <string name="jre_import_failed">JRE import failed: %1$s</string>
+    <string name="jre_deleted">Imported JRE deleted</string>
+    <string name="jre_delete_failed">Failed to delete imported JRE</string>
+    <string name="jre_delete_confirm_title">Delete imported JRE?</string>
+    <string name="jre_delete_confirm_message">The imported macOS ARM64 JRE will be removed from Machlator storage. The bundled runtime will be used instead.</string>
+    <string name="jre_no_file_selected">Select a .tar.gz archive first</string>
+    <string name="jre_probe_error_invalid_imported">Imported JRE is invalid (%1$s). Re-import or delete it before running the probe.</string>
+    <string name="jre_skipped_links_note">Skipped %1$d symlink entries during extraction.</string>
 
     <!-- Error Dialog -->
     <string name="error_title">Error</string>

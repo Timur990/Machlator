@@ -8,11 +8,15 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.View
 import android.view.WindowInsets
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.text.SimpleDateFormat
@@ -29,6 +33,7 @@ class MainActivity : Activity(), TurnedScreen {
         private const val REQ_EXPORT_LAYOUT = 1004
         private const val REQ_IMPORT_LAYOUT = 1005
         private const val REQ_PICK_DRIVER = 1006
+        private const val REQ_PICK_JRE = 1007
         /** How long a start waits for Steam to say whether the game has a newer version. */
         private const val STEAM_WAIT_MS = 4000L
         private const val KEY_SECTION = "game_section"
@@ -123,8 +128,17 @@ class MainActivity : Activity(), TurnedScreen {
         val root = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
         pageRoot = root
         root.addView(page.view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        // Temporary stage-1 probe button (java -version in its own process). Remove once the probe has been verified.
-        root.addView(ui.primary("PROBE java -version") { startJavaProbe() },
+        // Temporary stage-1 probe buttons (Import JRE + java -version in its own process).
+        val probeBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            addView(ui.ghost(str(R.string.jre_btn_manage)) { showImportJreDialog() },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = dp(8)
+                })
+            addView(ui.primary("PROBE java -version") { startJavaProbe() })
+        }
+        root.addView(probeBar,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 android.view.Gravity.END or android.view.Gravity.CENTER_VERTICAL).apply {
                 rightMargin = dp(8)
@@ -465,27 +479,253 @@ class MainActivity : Activity(), TurnedScreen {
     private fun gameRootPath(): String = game.dataRoot.trim()
 
     /**
-     * Temporary stage-1 probe: starts `runtime/bin/java -version` in the ":probe" service (its own process) through
-     * the same loader as a game. The log path is shown in the toast; stdout/stderr and the exit code go to that log.
+     * Stage-1 probe: starts `java -version` in the ":probe" service (its own process) through the same loader as a
+     * game. Prefers the saved imported macOS ARM64 JRE (validated before launch); falls back to the bundled Cristalix
+     * runtime only when no imported JRE is configured.
      */
     private fun startJavaProbe() {
         val data = setup.dataDir()
         val cristalix = File(data, "home/Library/Application Support/cristalix")
         val runtimeBin = File(cristalix, "runtime/bin")
-        val java = File(runtimeBin, "java")
+        val savedJre = ImportJre.getSavedJreFolder(this)
+
+        val probeExe: File
+        val probeCwd: File
+        val jreFolderArg: String?
+        val sourceLabel: String
+
+        if (savedJre != null) {
+            val validation = ImportJre.validateJreFolder(savedJre)
+            if (!validation.valid) {
+                showJreErrorDialog(str(R.string.jre_probe_error_invalid_imported, validation.reason))
+                return
+            }
+            probeExe = File(savedJre, "bin/java")
+            probeCwd = File(savedJre, "bin")
+            jreFolderArg = savedJre.absolutePath
+            sourceLabel = "imported ARM64 JRE" + (validation.javaVersion?.let { " ($it)" } ?: "")
+        } else {
+            val bundledJava = File(runtimeBin, "java")
+            if (!bundledJava.isFile) {
+                showJreErrorDialog("No imported JRE configured and bundled runtime was not found: ${bundledJava.absolutePath}")
+                return
+            }
+            probeExe = bundledJava
+            probeCwd = runtimeBin
+            jreFolderArg = null
+            sourceLabel = "bundled runtime"
+        }
+
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val logFile = File(LogStorage.getLogsDir(this), "java_probe_${stamp}.log")
         val env = arrayOf("C7X_BOOTSTRAPPER=" + File(cristalix, "bin/CristalixLauncher").absolutePath)
         val driver = DriverStore.find(this, setup.driverId)
         runCatching {
-            JavaProbeService.start(this, gameRootPath(), data.absolutePath, logFile.absolutePath, java.absolutePath,
-                arrayOf("-version"), env, runtimeBin.absolutePath,
-                driver?.dir?.absolutePath ?: "", driver?.libraryName ?: "")
+            JavaProbeService.start(
+                this,
+                gameRootPath(),
+                data.absolutePath,
+                logFile.absolutePath,
+                probeExe.absolutePath,
+                arrayOf("-version"),
+                env,
+                probeCwd.absolutePath,
+                driver?.dir?.absolutePath ?: "",
+                driver?.libraryName ?: "",
+                jreFolder = jreFolderArg,
+            )
         }.onFailure {
             Toast.makeText(this, "Java probe failed to start: $it", Toast.LENGTH_LONG).show()
             return
         }
-        Toast.makeText(this, "Java probe started: ${logFile.absolutePath}", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "Java probe started ($sourceLabel): ${logFile.absolutePath}", Toast.LENGTH_LONG).show()
+    }
+
+    // ---------------------------------------------------------------- macOS ARM64 JRE import dialog
+
+    private class JreDialogViews(
+        val dialog: AlertDialog,
+        val statusText: TextView,
+        val selectedFileText: TextView,
+        val progress: ProgressBar,
+        val selectBtn: Button,
+        val importBtn: Button,
+        val deleteBtn: Button,
+        val cancelBtn: Button,
+    )
+
+    private var jreDialogViews: JreDialogViews? = null
+    private var jreSelectedUri: Uri? = null
+    private var jreSelectedName: String? = null
+    private var jreImportBusy = false
+
+    private fun showImportJreDialog() {
+        jreDialogViews?.dialog?.takeIf { it.isShowing }?.let { return }
+        val view = layoutInflater.inflate(R.layout.import_jre_dialog, null)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.import_jre_title)
+            .setView(view)
+            .create()
+        val views = JreDialogViews(
+            dialog = dialog,
+            statusText = view.findViewById(R.id.txt_jre_status),
+            selectedFileText = view.findViewById(R.id.txt_selected_file),
+            progress = view.findViewById(R.id.progress_import),
+            selectBtn = view.findViewById(R.id.btn_select_file),
+            importBtn = view.findViewById(R.id.btn_import),
+            deleteBtn = view.findViewById(R.id.btn_delete_jre),
+            cancelBtn = view.findViewById(R.id.btn_cancel),
+        )
+        jreDialogViews = views
+        dialog.setOnDismissListener {
+            if (jreDialogViews === views) jreDialogViews = null
+        }
+
+        views.selectBtn.setOnClickListener {
+            if (jreImportBusy) return@setOnClickListener
+            val pickIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(
+                    Intent.EXTRA_MIME_TYPES,
+                    arrayOf("application/gzip", "application/x-gzip", "application/x-compressed-tar", "application/octet-stream"),
+                )
+            }
+            startActivityForResult(pickIntent, REQ_PICK_JRE)
+        }
+
+        views.importBtn.setOnClickListener {
+            if (jreImportBusy) return@setOnClickListener
+            val uri = jreSelectedUri
+            val name = jreSelectedName ?: "jre.tar.gz"
+            if (uri == null) {
+                Toast.makeText(this, str(R.string.jre_no_file_selected), Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            runJreImport(uri, name)
+        }
+
+        views.deleteBtn.setOnClickListener {
+            if (jreImportBusy) return@setOnClickListener
+            confirmDeleteJre()
+        }
+
+        views.cancelBtn.setOnClickListener {
+            if (!jreImportBusy) dialog.dismiss()
+        }
+
+        refreshImportJreDialog()
+        dialog.show()
+    }
+
+    private fun refreshImportJreDialog() {
+        val views = jreDialogViews ?: return
+        val saved = ImportJre.getSavedJreFolder(this)
+        val source = ImportJre.getSavedJreSource(this)
+        val hasSaved = saved != null
+
+        if (saved == null) {
+            views.statusText.text = str(R.string.jre_status_none)
+            views.importBtn.text = str(R.string.btn_import)
+            views.deleteBtn.visibility = View.GONE
+        } else {
+            val validation = ImportJre.validateJreFolder(saved)
+            if (validation.valid) {
+                val label = listOfNotNull(validation.javaVersion, source).joinToString(" · ").ifEmpty { saved.name }
+                views.statusText.text = str(R.string.jre_status_imported, label)
+            } else {
+                views.statusText.text = str(R.string.jre_status_invalid, validation.reason)
+            }
+            views.importBtn.text = str(R.string.btn_reimport)
+            views.deleteBtn.visibility = View.VISIBLE
+        }
+
+        val selName = jreSelectedName
+        if (selName != null && jreSelectedUri != null) {
+            views.selectedFileText.text = str(R.string.jre_selected_file, selName)
+            views.selectedFileText.visibility = View.VISIBLE
+        } else {
+            views.selectedFileText.visibility = View.GONE
+        }
+
+        views.progress.visibility = if (jreImportBusy) View.VISIBLE else View.GONE
+        views.dialog.setCancelable(!jreImportBusy)
+        views.selectBtn.isEnabled = !jreImportBusy
+        views.importBtn.isEnabled = !jreImportBusy && jreSelectedUri != null
+        views.deleteBtn.isEnabled = !jreImportBusy && hasSaved
+        views.cancelBtn.isEnabled = !jreImportBusy
+    }
+
+    private fun runJreImport(uri: Uri, name: String) {
+        jreImportBusy = true
+        jreDialogViews?.statusText?.text = str(R.string.jre_importing)
+        refreshImportJreDialog()
+        val app = applicationContext
+        Thread({
+            val result = ImportJre.importFromUri(app, uri, name) { status ->
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        jreDialogViews?.statusText?.text = status
+                    }
+                }
+            }
+            runOnUiThread {
+                jreImportBusy = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (result.ok) {
+                    val label = result.javaVersion ?: "ARM64"
+                    val baseMsg = str(R.string.jre_import_success, label)
+                    val fullMsg = if (result.skippedLinks > 0) {
+                        baseMsg + "\n" + str(R.string.jre_skipped_links_note, result.skippedLinks)
+                    } else baseMsg
+                    Toast.makeText(this, fullMsg, Toast.LENGTH_LONG).show()
+                } else {
+                    val detail = if (result.detail.isNotEmpty()) "${result.message}: ${result.detail}" else result.message
+                    showJreErrorDialog(str(R.string.jre_import_failed, detail))
+                }
+                refreshImportJreDialog()
+            }
+        }, "mlr-import-jre").start()
+    }
+
+    private fun confirmDeleteJre() {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.jre_delete_confirm_title)
+            .setMessage(R.string.jre_delete_confirm_message)
+            .setNegativeButton(R.string.btn_cancel, null)
+            .setPositiveButton(R.string.btn_delete_jre) { _, _ ->
+                val ok = ImportJre.deleteImportedJre(applicationContext)
+                jreSelectedUri = null
+                jreSelectedName = null
+                Toast.makeText(
+                    this,
+                    str(if (ok) R.string.jre_deleted else R.string.jre_delete_failed),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                refreshImportJreDialog()
+            }
+            .show()
+    }
+
+    private fun showJreErrorDialog(message: String) {
+        val view = layoutInflater.inflate(R.layout.error_dialog, null)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.error_title)
+            .setView(view)
+            .create()
+        view.findViewById<TextView>(R.id.txt_message).text = message
+        view.findViewById<Button>(R.id.btn_ok).setOnClickListener { dialog.dismiss() }
+        dialog.show()
+    }
+
+    private fun queryDisplayName(uri: Uri): String {
+        val fromResolver = runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+            }
+        }.getOrNull()
+        return fromResolver?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "jre.tar.gz"
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -849,6 +1089,11 @@ class MainActivity : Activity(), TurnedScreen {
                 val app = applicationContext
                 val id = game.id
                 Components.installDriver(this, uri) { d -> if (d != null) chooseDriver(app, id, d.id) }
+            }
+            REQ_PICK_JRE -> {
+                jreSelectedUri = uri
+                jreSelectedName = queryDisplayName(uri)
+                refreshImportJreDialog()
             }
             REQ_EXPORT_LAYOUT -> {
                 val text = layoutExportText ?: return
