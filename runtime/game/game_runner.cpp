@@ -1696,12 +1696,16 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv,
     if (asked_dir) target = bundle_main_program(target);
     const std::string own_bundle = target.empty() ? std::string() : bundle_of_executable(target);
     if (target.empty() || own_bundle.empty()) {
-        // Standalone non-.app executable (e.g. runtime/bin/java): try concurrent Android child process (:probe)
-        // when a child spawn sink is attached. Never silently substitute an x86_64 binary.
+        // Standalone executables can run in the Android child process. A non-ARM64
+        // Cristalix "java" launcher may be redirected there to the validated imported ARM64 JRE.
         vfs::ensure_file(target);
         const ProgramKind kind = target.empty() ? ProgramKind::kMissing : probe_program(target);
+        const size_t slash = target.find_last_of('/');
+        const std::string executable_name = slash == std::string::npos
+            ? target : target.substr(slash + 1);
+        const bool imported_jre_redirect = executable_name == "java" && kind == ProgramKind::kOtherCpu;
         ChildSpawnSinkFn sink = g_child_spawn_sink.load(std::memory_order_acquire);
-        if (kind == ProgramKind::kArm64 && sink != nullptr) {
+        if ((kind == ProgramKind::kArm64 || imported_jre_redirect) && sink != nullptr) {
             ChildSpawnRequest req;
             req.virtual_pid = child_pid;
             req.exe_path = target;
