@@ -29,14 +29,14 @@ class ImportJre {
             require(bytes.size >= 8) { "Need at least 8 bytes, got ${bytes.size}" }
             // Little-endian: byte 0 is LSB
             val magic = (bytes[0].toInt() and 0xFF) or
-                        (bytes[1].toInt() and 0xFF) shl 8 or
-                        (bytes[2].toInt() and 0xFF) shl 16 or
-                        (bytes[3].toInt() and 0xFF) shl 24
+                        ((bytes[1].toInt() and 0xFF) shl 8) or
+                        ((bytes[2].toInt() and 0xFF) shl 16) or
+                        ((bytes[3].toInt() and 0xFF) shl 24)
             // Little-endian: byte 4 is LSB
             val cputype = (bytes[4].toInt() and 0xFF) or
-                          (bytes[5].toInt() and 0xFF) shl 8 or
-                          (bytes[6].toInt() and 0xFF) shl 16 or
-                          (bytes[7].toInt() and 0xFF) shl 24
+                          ((bytes[5].toInt() and 0xFF) shl 8) or
+                          ((bytes[6].toInt() and 0xFF) shl 16) or
+                          ((bytes[7].toInt() and 0xFF) shl 24)
 
             return when {
                 magic == MACH_O_MAGIC && cputype == CPU_ARM64 -> "arm64"

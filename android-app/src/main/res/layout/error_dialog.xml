@@ -9,7 +9,7 @@
         android:id="@+id/txt_message"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:textColor="?attr/colorError"
+        android:textColor="?attr/uiText"
         android:layout_marginBottom="8dp"/>
 
     <Button

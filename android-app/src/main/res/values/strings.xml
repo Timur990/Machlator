@@ -1874,16 +1874,16 @@
     <string name="zero_new_textures">Zero new textures</string>
     <string name="zoom">Zoom +</string>
     <string name="zoom_2">Zoom −</string>
+
+    <!-- JRE Import Dialog -->
+    <string name="import_jre_title">Import macOS JRE</string>
+    <string name="import_jre_message">Select a .tar.gz archive containing macOS aarch64 JRE</string>
+    <string name="btn_import">Import</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="btn_select_file">Select .tar.gz file</string>
+
+    <!-- Error Dialog -->
+    <string name="error_title">Error</string>
+    <string name="error_jre_invalid">Archive does not contain valid macOS aarch64 JRE</string>
+    <string name="error_extract_failed">Failed to extract JRE archive</string>
 </resources>
-
-<!-- JRE Import Dialog -->
-<string name="import_jre_title">Import macOS JRE</string>
-<string name="import_jre_message">Select a .tar.gz archive containing macOS aarch64 JRE</string>
-<string name="btn_import">Import</string>
-<string name="btn_cancel">Cancel</string>
-<string name="btn_select_file">Select .tar.gz file</string>
-
-<!-- Error Dialog -->
-<string name="error_title">Error</string>
-<string name="error_jre_invalid">Archive does not contain valid macOS aarch64 JRE</string>
-<string name="error_extract_failed">Failed to extract JRE archive</string>
