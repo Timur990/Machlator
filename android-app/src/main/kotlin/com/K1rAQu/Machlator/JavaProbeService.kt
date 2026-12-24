@@ -208,6 +208,7 @@ class JavaProbeService : Service() {
                 var targetArgs = argv
                 var targetCwd = cwd
                 var shouldRun = true
+                var dyldLibPath: String? = null
 
                 if (jreFolder != null) {
                     val validation = ImportJre.validateJreFolder(jreFolder)
@@ -216,6 +217,11 @@ class JavaProbeService : Service() {
                         targetExe = javaPath.absolutePath
                         targetArgs = if (argv.isEmpty()) arrayOf("-version") else argv
                         targetCwd = File(jreFolder, "bin").absolutePath
+                        dyldLibPath = listOf(
+                            File(jreFolder, "lib"),
+                            File(jreFolder, "lib/server")
+                        ).filter { it.isDirectory }
+                            .joinToString(":") { it.absolutePath }
                         val ver = validation.javaVersion ?: "unknown"
                         val msg = "using imported aarch64 JRE: $jreFolder (version=$ver, jvm=${validation.jvmLibPath}, jli=${validation.jliLibPath ?: "missing"})"
                         Log.i(TAG, msg)
@@ -241,9 +247,14 @@ class JavaProbeService : Service() {
                 }
 
                 if (shouldRun) {
+                    // Add DYLD_LIBRARY_PATH for the JRE's lib/ directory so dyld can find libjvm.dylib and libjli.dylib
+                    val envWithDyldLib = if (dyldLibPath != null)
+                        env + ("DYLD_LIBRARY_PATH=$dyldLibPath")
+                    else
+                        env
                     append(logPath, "launch: targetExe=$targetExe targetArgs=${targetArgs.joinToString(" ")} targetCwd=$targetCwd noVulkan=$noVulkan")
                     MachlatorJni.nativeSetNextNoVulkan(noVulkan)
-                    MachlatorJni.nativeSetLaunchScript(targetArgs, env, targetCwd)
+                    MachlatorJni.nativeSetLaunchScript(targetArgs, envWithDyldLib, targetCwd)
                     code = MachlatorJni.nativeRunGame(
                         null, 1920, 1080, gameRoot, dataDir, logPath,
                         0, false, false, false,
