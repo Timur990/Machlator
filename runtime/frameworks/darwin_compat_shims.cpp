@@ -1,3 +1,4 @@
+#include "../darwin/child_process.hpp"
 #include "darwin_compat_shims.hpp"
 
 #include <arpa/inet.h>
@@ -202,6 +203,17 @@ void before_own_sigkill(int host_signal) {
 }
 
 int compat_kill(pid_t pid, int sig) {
+    int child_err = 0;
+    if (darwin::child_process::registry().signal_child(pid, sig, child_err)) {
+        if (sig != 0) {
+            MLR_LOGI(kTag, "kill(virtual pid %d, Darwin signal %d) -> err=%d", pid, sig, child_err);
+        }
+        if (child_err != 0) {
+            set_errno_darwin(child_err);
+            return -1;
+        }
+        return 0;
+    }
     const int hs = darwin_sig_to_host(sig);
     if (hs < 0) {
         set_errno_darwin(darwin::kDarwinEINVAL);
@@ -4707,9 +4719,13 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
         set_errno_darwin(2);
         return -1;
     });
-    reg(sys, "_waitpid", +[](int, int*, int) -> int {
-        set_errno_darwin(10);  // ECHILD: there are no children
-        return -1;
+    reg(sys, "_waitpid", +[](int pid, int* status, int options) -> int {
+        int err = 0;
+        const int r = darwin::child_process::registry().wait_for(pid, status, options, err);
+        if (r < 0) set_errno_darwin(err);
+        MLR_LOGI(kTag, "waitpid(pid=%d, options=0x%x) -> %d (status=0x%x, err=%d)", pid, options, r,
+                 status ? *status : 0, err);
+        return r;
     });
     reg(sys, "_inet_aton", +[](const char* text, in_addr* out) -> int { return ::inet_aton(text, out); });
     // Android has no /etc/protocols: Bionic's getprotobyname returns NULL for every name, and libwebsockets (EOS SDK)

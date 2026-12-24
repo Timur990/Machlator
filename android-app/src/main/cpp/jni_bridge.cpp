@@ -328,6 +328,11 @@ bool text_prompt_to_launcher(const machlator::frameworks::TextPromptRequest& r) 
 // starts that app. Called on the thread that ends the process, right before it ends.
 jmethodID g_relaunch = nullptr;
 
+// Concurrent non-.app ARM64 Mach-O child process (:probe) -> MachlatorJni.spawnChild / killChild.
+jmethodID g_child_spawn = nullptr;
+jmethodID g_child_kill = nullptr;
+std::atomic<bool> g_no_vulkan{false};
+
 void relaunch_through_launcher(const char* request_file) {
     if (!g_vm || !g_jni_class || !g_relaunch || !request_file) return;
     run_on_jni_stack([&] {
@@ -343,6 +348,74 @@ void relaunch_through_launcher(const char* request_file) {
             MLR_LOGW("MLR_RUN", "relaunch: exception: %s", exc.c_str());
         }
     });
+}
+
+jobjectArray std_vec_to_jstring_array(JNIEnv* env, const std::vector<std::string>& items) {
+    jclass str_cls = env->FindClass("java/lang/String");
+    if (!str_cls) return nullptr;
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(items.size()), str_cls, nullptr);
+    if (!arr) return nullptr;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (jstring js = utf8_to_jstring(env, items[i].c_str())) {
+            env->SetObjectArrayElement(arr, static_cast<jsize>(i), js);
+            env->DeleteLocalRef(js);
+        }
+    }
+    return arr;
+}
+
+bool child_spawn_through_launcher(const machlator::game::ChildSpawnRequest& req) {
+    if (!g_vm || !g_jni_class || !g_child_spawn) return false;
+    bool ok = false;
+    run_on_jni_stack([&] {
+        VmThread vm;
+        JNIEnv* env = vm.env();
+        if (!env) return;
+        env->PushLocalFrame(32);
+        jstring exe = utf8_to_jstring(env, req.exe_path.c_str());
+        jobjectArray argv = std_vec_to_jstring_array(env, req.argv);
+        jobjectArray envp = std_vec_to_jstring_array(env, req.envp);
+        jstring cwd = utf8_to_jstring(env, req.cwd.c_str());
+        jstring game_root = utf8_to_jstring(env, req.game_root.c_str());
+        jstring data_dir = utf8_to_jstring(env, req.data_dir.c_str());
+        jstring log_path = utf8_to_jstring(env, req.log_path.c_str());
+        jstring drv_dir = utf8_to_jstring(env, req.vk_driver_dir.c_str());
+        jstring drv_lib = utf8_to_jstring(env, req.vk_driver_lib.c_str());
+        if (exe && argv && envp && cwd && game_root && data_dir && log_path && drv_dir && drv_lib) {
+            jboolean res = env->CallStaticBooleanMethod(
+                g_jni_class, g_child_spawn, static_cast<jint>(req.virtual_pid), exe, argv, envp, cwd,
+                game_root, data_dir, log_path, drv_dir, drv_lib, static_cast<jboolean>(req.no_vulkan ? JNI_TRUE : JNI_FALSE));
+            if (env->ExceptionCheck()) {
+                const std::string exc = take_jni_exception(env);
+                MLR_LOGW("MLR_RUN", "spawnChild: exception: %s", exc.c_str());
+                ok = false;
+            } else {
+                ok = (res == JNI_TRUE);
+            }
+        }
+        env->PopLocalFrame(nullptr);
+    });
+    return ok;
+}
+
+bool child_kill_through_launcher(int virtual_pid, int darwin_sig) {
+    if (!g_vm || !g_jni_class || !g_child_kill) return false;
+    bool ok = false;
+    run_on_jni_stack([&] {
+        VmThread vm;
+        JNIEnv* env = vm.env();
+        if (!env) return;
+        jboolean res = env->CallStaticBooleanMethod(
+            g_jni_class, g_child_kill, static_cast<jint>(virtual_pid), static_cast<jint>(darwin_sig));
+        if (env->ExceptionCheck()) {
+            const std::string exc = take_jni_exception(env);
+            MLR_LOGW("MLR_RUN", "killChild: exception: %s", exc.c_str());
+            ok = false;
+        } else {
+            ok = (res == JNI_TRUE);
+        }
+    });
+    return ok;
 }
 
 // Steam Cloud saves that differ on both sides (frameworks::set_cloud_choice_sink) -> MachlatorJni.cloudChoice(line):
@@ -745,6 +818,41 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetRelaunchSink(JNIEnv* env, jclass
     machlator::game::set_relaunch_sink(g_relaunch ? &relaunch_through_launcher : nullptr);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetNextNoVulkan(JNIEnv* /*env*/, jclass /*clazz*/, jboolean on) {
+    g_no_vulkan.store(on == JNI_TRUE, std::memory_order_release);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeSetChildSpawnSink(JNIEnv* env, jclass clazz, jboolean present) {
+    if (present != JNI_TRUE) {
+        machlator::game::set_child_spawn_sink(nullptr);
+        machlator::game::set_child_kill_sink(nullptr);
+        return;
+    }
+    if (!g_vm) env->GetJavaVM(&g_vm);
+    if (!g_jni_class) g_jni_class = static_cast<jclass>(env->NewGlobalRef(clazz));
+    if (!g_child_spawn) {
+        g_child_spawn = env->GetStaticMethodID(
+            g_jni_class, "spawnChild",
+            "(ILjava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;"
+            "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)Z");
+    }
+    if (!g_child_kill) {
+        g_child_kill = env->GetStaticMethodID(g_jni_class, "killChild", "(II)Z");
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    machlator::game::set_child_spawn_sink(g_child_spawn ? &child_spawn_through_launcher : nullptr);
+    machlator::game::set_child_kill_sink(g_child_kill ? &child_kill_through_launcher : nullptr);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_K1rAQu_Machlator_MachlatorJni_nativeNotifyChildExit(JNIEnv* /*env*/, jclass /*clazz*/, jint virtual_pid,
+                                                             jint exit_code, jint term_signal) {
+    machlator::game::notify_child_exit(static_cast<int>(virtual_pid), static_cast<int>(exit_code),
+                                       static_cast<int>(term_signal));
+}
+
 extern "C" JNIEXPORT jint JNICALL
 Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     JNIEnv* env,
@@ -797,6 +905,7 @@ Java_com_K1rAQu_Machlator_MachlatorJni_nativeRunGame(
     cfg.min_log_level = (debug_log == JNI_TRUE) ? machlator::LogLevel::Debug : machlator::LogLevel::Info;
     cfg.shader_debug = (shader_debug == JNI_TRUE);
     cfg.pso_warmup_only = (pso_warmup_only == JNI_TRUE);
+    cfg.no_vulkan = g_no_vulkan.exchange(false, std::memory_order_acq_rel);
     cfg.vk_driver_dir = jstring_to_std(env, vk_driver_dir);
     cfg.vk_driver_lib = jstring_to_std(env, vk_driver_lib);
     cfg.tu_debug = jstring_to_std(env, tu_debug);

@@ -42,6 +42,9 @@ struct RunnerConfig {
     // Build the recorded PSO library into the pipeline cache and return without starting the game
     // (launcher button "compile PSO"). A normal launch runs the same warm-up for whatever is missing.
     bool pso_warmup_only = false;
+    // Headless child/CLI mode: skip Vulkan initialization (prevents opening a second Vulkan context when a
+    // child ARM64 Mach-O such as bin/java runs alongside an active :game process).
+    bool no_vulkan = false;
     // Launcher setting: how many of the missing recorded PSOs are built before a normal launch (gfx::metal::StartupBuild).
     int startup_build = 2;
     // Launcher switch: GPU profiling, driver shader statistics, ir3 dumps (MetalDebugOptions::perf_diagnostics).
@@ -225,6 +228,28 @@ void set_player_args(std::vector<std::string> args);
 // request file (<log folder>/machlator_relaunch) when the game process ends after the game asked for another app.
 // nullptr = none.
 void set_relaunch_sink(void (*sink)(const char* request_file));
+
+// Request to run a non-.app ARM64 Mach-O helper/program (such as bin/java) in a separate Android process (:probe)
+// while the parent game process stays alive.
+struct ChildSpawnRequest {
+    int virtual_pid = 0;
+    std::string exe_path;
+    std::vector<std::string> argv;
+    std::vector<std::string> envp;
+    std::string cwd;
+    std::string game_root;
+    std::string data_dir;
+    std::string log_path;
+    std::string vk_driver_dir;
+    std::string vk_driver_lib;
+    bool no_vulkan = true;
+};
+using ChildSpawnSinkFn = bool (*)(const ChildSpawnRequest& req);
+using ChildKillSinkFn = bool (*)(int virtual_pid, int darwin_sig);
+void set_child_spawn_sink(ChildSpawnSinkFn sink);
+void set_child_kill_sink(ChildKillSinkFn sink);
+// Called from Android IPC watcher when the child process exits, crashes, or times out.
+void notify_child_exit(int virtual_pid, int exit_code, int term_signal);
 // Called when the game ends the process (exit() and the ways that lead to it), before the runtime's own end: the Linux
 // host keeps the game's home in Steam Cloud from here. Not called when run_game returns; the host handles that itself.
 void set_game_end_hook(void (*hook)());

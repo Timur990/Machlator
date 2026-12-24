@@ -80,17 +80,20 @@ using ExecPrepareFn = int (*)(const std::string& path, std::vector<std::string> 
                               bool has_env);
 void set_exec_handler(ExecPrepareFn prepare, void (*commit)());
 
-// posix_spawn and the like, and `open <app>`: another macOS program started beside the calling one. Android cannot run
-// a second Mac program in this process while the first one runs, so the runner takes it as "start this program when the
-// calling one has ended" (a game that quits and starts another build of itself: The Long Dark's WINTERMUTE episodes,
-// 2026-12-12). `spawn` gets the program's Android path and its arguments (argv[0] first) and answers a Darwin errno or 0.
-using SpawnFn = int (*)(const std::string& path, const std::vector<std::string>& argv);
+// posix_spawn and the like, and `open <app>`: another macOS program started beside the calling one.
+// - For .app bundles / `open`: the runner hands the request to machlator_relaunch (starts after this game ends).
+// - For standalone ARM64 Mach-O helpers (e.g. bin/java): the runner may start a separate Android child process (:probe).
+// `spawn` receives Android path, argv (argv[0] first), envp (may be empty), cwd, and the allocated virtual child_pid.
+// Returns a Darwin errno or 0.
+using SpawnFn = int (*)(const std::string& path, const std::vector<std::string>& argv,
+                        const std::vector<std::string>& envp, const std::string& cwd, int child_pid);
 void set_spawn_handler(SpawnFn spawn);
 
-// The one place every way of starting a program beside this one ends in (posix_spawn, posix_spawnp, system("open ...")):
-// `path` as the game gave it (a Mac path, or a bare name to look up in PATH when `search` is set). Answers a Darwin errno
-// or 0, with *pid set to a number of its own then.
-int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller);
+// The one place every way of starting a program beside this one ends in (posix_spawn, posix_spawnp, system("open ..."),
+// exec* inside fork_in_place): `path` as the game gave it (a Mac path, or a bare name to look up in PATH when `search`
+// is set). Answers a Darwin errno or 0, with *pid set to the virtual child PID then.
+int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller,
+                  char* const* envp = nullptr);
 
 // fork(): the child's part of the calling code runs first, in the same thread, up to its exec (taken as spawn_program)
 // or _exit; then fork returns again in the parent (fork_in_place.hpp), with -1 when no program was started.

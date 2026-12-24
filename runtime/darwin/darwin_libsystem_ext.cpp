@@ -58,6 +58,7 @@
 #include "clone_tree.hpp"
 #include "darwin_abi.hpp"
 #include "darwin_fts.hpp"
+#include "child_process.hpp"
 #include "fork_in_place.hpp"
 #include "guest_pthread.hpp"
 #include "icmp_dgram.hpp"
@@ -2707,14 +2708,18 @@ std::vector<std::string> string_list(char* const* list) {
 // --- exec in the child's part of a fork (fork_in_place.hpp): the way a Mac program starts another one beside itself.
 // The program is handed to the runner as posix_spawn's is (spawn_program), and the child's part is over: fork returns
 // in the parent. A program the runner does not take is exec's error, and the child's part goes on to its own _exit.
-[[gnu::noinline]] int spawn_from_list(const char* path, const char* arg0, char* const* stack, bool search, const void* caller) {
+[[gnu::noinline]] int spawn_from_list(const char* path, const char* arg0, char* const* stack, bool search,
+                                     bool with_env, const void* caller) {
     std::vector<char*> argv;
+    char* const* after = stack;
     if (arg0) {
         argv.push_back(const_cast<char*>(arg0));
-        for (char* const* a = stack; *a; ++a) argv.push_back(*a);
+        while (*after) argv.push_back(*after++);
+        ++after;
     }
     argv.push_back(nullptr);
-    return spawn_program(nullptr, path, argv.data(), search, caller);
+    char* const* envp = with_env ? *reinterpret_cast<char* const* const*>(after) : nullptr;
+    return spawn_program(nullptr, path, argv.data(), search, caller, envp);
 }
 // Nothing with a destructor is alive when the child's part ends: fork_in_place::end_child leaves without unwinding.
 int exec_in_fork_child(const char* what, const char* path, int err) {
@@ -2744,20 +2749,23 @@ int execvp_impl(const char* path, char* const* argv) {
 }
 int execve_impl(const char* path, char* const* argv, char* const* envp) {
     if (fork_in_place::in_child())
-        return exec_in_fork_child("execve", path, spawn_program(nullptr, path, argv, false, __builtin_return_address(0)));
+        return exec_in_fork_child("execve", path,
+                                  spawn_program(nullptr, path, argv, false, __builtin_return_address(0), envp));
     if (exec_accepted("execve", path, argv, envp, true, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
 }  // namespace
 extern "C" int mlr_execl_stk(const char* path, const char* arg0, char* const* stack) {
     if (fork_in_place::in_child())
-        return exec_in_fork_child("execl", path, spawn_from_list(path, arg0, stack, true, __builtin_return_address(0)));
+        return exec_in_fork_child("execl", path,
+                                  spawn_from_list(path, arg0, stack, true, false, __builtin_return_address(0)));
     if (execl_accepted("execl", path, arg0, stack, false, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
 extern "C" int mlr_execle_stk(const char* path, const char* arg0, char* const* stack) {
     if (fork_in_place::in_child())
-        return exec_in_fork_child("execle", path, spawn_from_list(path, arg0, stack, false, __builtin_return_address(0)));
+        return exec_in_fork_child("execle", path,
+                                  spawn_from_list(path, arg0, stack, false, true, __builtin_return_address(0)));
     if (execl_accepted("execle", path, arg0, stack, true, __builtin_return_address(0))) g_exec_commit();
     return -1;
 }
@@ -2767,30 +2775,64 @@ void set_exec_handler(ExecPrepareFn prepare, void (*commit)()) {
 }
 namespace {
 SpawnFn g_spawn = nullptr;
-std::atomic<int> g_spawned_pid{70000};  // numbers given out for programs started this way (no real process)
 }  // namespace
 void set_spawn_handler(SpawnFn spawn) { g_spawn = spawn; }
 
-int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller) {
+int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, const void* caller,
+                  char* const* envp) {
     if (pid) *pid = 0;
     if (!path || !*path) return kDarwinENOENT;
     std::vector<std::string> args = string_list(argv);
     if (args.empty()) args.emplace_back(path);
+    std::vector<std::string> env = string_list(envp);
     std::string text;
     for (const std::string& a : args) text += (text.empty() ? "" : " ") + a;
-    // `open` (/usr/bin/open, or found in PATH by posix_spawnp) is Launch Services' tool: the handler reads its arguments.
+
+    // Allocate PID once (reuse fork_in_place's PID inside fork child).
+    const int child_pid = fork_in_place::in_child()
+        ? fork_in_place::state().child_pid
+        : child_process::registry().allocate_pid();
+
     const char* slash = std::strrchr(path, '/');
-    const bool open_tool = std::strcmp(path, "/usr/bin/open") == 0 || (search && !slash && std::strcmp(path, "open") == 0);
-    const std::string host = open_tool ? std::string("open") : remap_darwin_path(path);
+    const char* leaf = slash ? slash + 1 : path;
+
+    if (std::strcmp(leaf, "xattr") == 0) {
+        MLR_LOGI(kTag, "spawn('%s'): xattr no-op (virtual pid=%d)",
+                 path, child_pid);
+        child_process::registry().register_exited(child_pid, path, 0, 0);
+        if (pid) *pid = child_pid;
+        return 0;
+    }
+
+    const bool open_tool =
+        std::strcmp(path, "/usr/bin/open") == 0 ||
+        (search && !slash && std::strcmp(path, "open") == 0);
+
+    const std::string host =
+        open_tool ? std::string("open") : remap_darwin_path(path);
+
     if (!g_spawn) {
-        MLR_LOGW(kTag, "spawn('%s': %s) from %s: no runner to take it", path, text.c_str(), caller_text(caller).c_str());
+        child_process::registry().remove(child_pid);
         return exec_error(path, "posix_spawn", caller);
     }
-    MLR_LOGI(kTag, "spawn('%s': %s) from %s", path, text.c_str(), caller_text(caller).c_str());
-    const int err = g_spawn(host, args);
-    if (err == 0 && pid) *pid = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
-    return err;
-}
+
+    char cwd_buf[4096];
+    const std::string cwd =
+        ::getcwd(cwd_buf, sizeof(cwd_buf))
+            ? std::string(cwd_buf) : std::string();
+
+    MLR_LOGI(kTag, "spawn('%s': %s) from %s (virtual pid=%d, env=%zu, cwd='%s')",
+             path, text.c_str(), caller_text(caller).c_str(),
+             child_pid, env.size(), cwd.c_str());
+
+    const int err = g_spawn(host, args, env, cwd, child_pid);
+    if (err != 0) {
+        child_process::registry().remove(child_pid);
+        return err;
+    }
+
+    if (pid) *pid = child_pid;
+    return 0;
 
 // --- fork / vfork ---------------------------------------------------------------------------------------------------
 // No second process: the child's part of the caller runs first, in this thread, up to its exec or _exit, then fork
@@ -2809,7 +2851,7 @@ void end_fork_child_on_exit(const char* what, int code) {
 
 namespace {
 int fork_impl() {
-    const int pid = g_spawned_pid.fetch_add(1, std::memory_order_relaxed);
+    const int pid = child_process::registry().allocate_pid();
     MLR_LOGI(kTag, "fork() from %s: no second process here - the child's part of the caller runs first, in this thread, "
              "up to its exec or _exit; then fork returns %d in the parent", caller_text(__builtin_return_address(0)).c_str(), pid);
     const int r = fork_in_place::begin(pid);
@@ -2835,11 +2877,21 @@ int setsid_impl() {
     return -1;
 }
 
-int posix_spawn_impl(pid_t* pid, const char* path, const void*, const void*, char* const* argv, char* const*) {
-    return spawn_program(pid, path, argv, false, __builtin_return_address(0));  // returns the error number
+int posix_spawn_impl(pid_t* pid, const char* path, const void* file_actions, const void*, char* const* argv,
+                     char* const* envp) {
+    if (file_actions) {
+        MLR_LOGI(kTag, "posix_spawn('%s'): file_actions=%p passed (fd forwarding not implemented in prototype)",
+                 path ? path : "(null)", file_actions);
+    }
+    return spawn_program(pid, path, argv, false, __builtin_return_address(0), envp);  // returns the error number
 }
-int posix_spawnp_impl(pid_t* pid, const char* path, const void*, const void*, char* const* argv, char* const*) {
-    return spawn_program(pid, path, argv, true, __builtin_return_address(0));
+int posix_spawnp_impl(pid_t* pid, const char* path, const void* file_actions, const void*, char* const* argv,
+                      char* const* envp) {
+    if (file_actions) {
+        MLR_LOGI(kTag, "posix_spawnp('%s'): file_actions=%p passed (fd forwarding not implemented in prototype)",
+                 path ? path : "(null)", file_actions);
+    }
+    return spawn_program(pid, path, argv, true, __builtin_return_address(0), envp);
 }
 
 // --- NSVersionOfLinkTimeLibrary(name): the current_version of the library the main executable was linked with, from
@@ -3705,8 +3757,19 @@ void register_libsystem_ext(loader::SymbolResolver& resolver) {
     reg(sys, "_setsid", &setsid_impl);
     reg(sys, "_posix_spawn", &posix_spawn_impl);
     reg(sys, "_posix_spawnp", &posix_spawnp_impl);
-    reg(sys, "_posix_spawn_file_actions_addopen", +[](void*, int, const char*, int, mode_t) -> int { return 0; });
-    reg(sys, "_posix_spawn_file_actions_addclose", +[](void*, int) -> int { return 0; });
+    reg(sys, "_posix_spawn_file_actions_addopen", +[](void*, int fd, const char* path, int, mode_t) -> int {
+        MLR_LOGI(kTag, "posix_spawn_file_actions_addopen(fd=%d, path='%s') [not forwarded yet]", fd,
+                 path ? path : "(null)");
+        return 0;
+    });
+    reg(sys, "_posix_spawn_file_actions_addclose", +[](void*, int fd) -> int {
+        MLR_LOGI(kTag, "posix_spawn_file_actions_addclose(fd=%d) [not forwarded yet]", fd);
+        return 0;
+    });
+    reg(sys, "_posix_spawn_file_actions_adddup2", +[](void*, int fd, int newfd) -> int {
+        MLR_LOGI(kTag, "posix_spawn_file_actions_adddup2(fd=%d -> %d) [not forwarded yet]", fd, newfd);
+        return 0;
+    });
     // libproc: which processes have a file open, and what a descriptor of a process is. An app sees only itself here.
     reg(sys, "_proc_listpidspath", +[](uint32_t, uint32_t, const char*, uint32_t, void*, int) -> int {
         SYS_ONCE("proc_listpidspath", "other processes are not visible to an app: none");

@@ -3,24 +3,32 @@ package com.K1rAQu.Machlator
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.os.IBinder
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Stage-1 probe: runs a Mach-O program as the main program of its own Android process, through the same runtime
- * loader as a game (nativeRunGame with no window: Vulkan starts headless). Its stdout/stderr go to the log file,
- * and the program's return code is appended to the same log when nativeRunGame comes back.
+ * Stage-1 probe and limited standalone child runner in its own Android process (":probe").
  *
- * Kept in a process of its own (":probe") so the launcher's process keeps running while the program starts.
+ * Modes:
+ *  - Manual probe (`start`): runs `bin/java -version` (preferring a validated imported ARM64 JRE if passed via
+ *    [EXTRA_JRE_FOLDER]) and writes stdout/stderr + exit code to [EXTRA_LOG_PATH].
+ *  - Child spawn (`startChild`, [ACTION_SPAWN_CHILD]): launched by `:game` for standalone non-.app ARM64 Mach-O
+ *    executables (such as `bin/java`). Connects back over an abstract [LocalSocket] so the parent receives real
+ *    exit code / crash EOF / BUSY status and can send KILL requests. Runs with `noVulkan = true` by default so
+ *    no second Vulkan context is opened alongside `:game`.
  *
- * If [EXTRA_JRE_FOLDER] is passed, this service validates its JRE structure and ARM64 Mach-O binaries before running
- * `<jreFolder>/bin/java`. An invalid imported JRE fails explicitly and is never silently replaced with another binary.
+ * Note: `:probe` is a single Android process, so at most one child runs concurrently in this prototype.
  */
 class JavaProbeService : Service() {
     companion object {
         private const val TAG = "MLR_PROBE"
+        const val ACTION_SPAWN_CHILD = "com.K1rAQu.Machlator.action.SPAWN_CHILD"
+        const val ACTION_KILL_CHILD = "com.K1rAQu.Machlator.action.KILL_CHILD"
+
         const val EXTRA_GAME_ROOT = "probe_game_root"
         const val EXTRA_DATA_DIR = "probe_data_dir"
         const val EXTRA_LOG_PATH = "probe_log_path"
@@ -32,6 +40,10 @@ class JavaProbeService : Service() {
         const val EXTRA_DRIVER_LIB = "probe_driver_lib"
         /** Extra string: path to imported macOS aarch64 JRE folder (containing bin/java + lib/). */
         const val EXTRA_JRE_FOLDER = "jre_folder"
+        const val EXTRA_CHILD_PID = "child_virtual_pid"
+        const val EXTRA_IPC_SOCKET = "child_ipc_socket"
+        const val EXTRA_NO_VULKAN = "probe_no_vulkan"
+        const val EXTRA_KILL_SIG = "child_kill_sig"
 
         fun start(
             ctx: Context,
@@ -45,6 +57,7 @@ class JavaProbeService : Service() {
             driverDir: String,
             driverLib: String,
             jreFolder: String? = null,
+            noVulkan: Boolean = false,
         ) {
             val intent = Intent(ctx, JavaProbeService::class.java)
                 .putExtra(EXTRA_GAME_ROOT, gameRoot)
@@ -56,19 +69,90 @@ class JavaProbeService : Service() {
                 .putExtra(EXTRA_CWD, cwd)
                 .putExtra(EXTRA_DRIVER_DIR, driverDir)
                 .putExtra(EXTRA_DRIVER_LIB, driverLib)
+                .putExtra(EXTRA_NO_VULKAN, noVulkan)
             if (!jreFolder.isNullOrEmpty()) {
                 intent.putExtra(EXTRA_JRE_FOLDER, jreFolder)
             }
             ctx.startService(intent)
         }
+
+        fun startChild(
+            ctx: Context,
+            virtualPid: Int,
+            ipcSocketName: String,
+            gameRoot: String,
+            dataDir: String,
+            logPath: String,
+            exePath: String,
+            argv: Array<String>,
+            env: Array<String>,
+            cwd: String,
+            driverDir: String,
+            driverLib: String,
+            noVulkan: Boolean = true,
+        ) {
+            val intent = Intent(ctx, JavaProbeService::class.java)
+                .setAction(ACTION_SPAWN_CHILD)
+                .putExtra(EXTRA_CHILD_PID, virtualPid)
+                .putExtra(EXTRA_IPC_SOCKET, ipcSocketName)
+                .putExtra(EXTRA_GAME_ROOT, gameRoot)
+                .putExtra(EXTRA_DATA_DIR, dataDir)
+                .putExtra(EXTRA_LOG_PATH, logPath)
+                .putExtra(EXTRA_EXE_PATH, exePath)
+                .putExtra(EXTRA_ARGV, argv)
+                .putExtra(EXTRA_ENV, env)
+                .putExtra(EXTRA_CWD, cwd)
+                .putExtra(EXTRA_DRIVER_DIR, driverDir)
+                .putExtra(EXTRA_DRIVER_LIB, driverLib)
+                .putExtra(EXTRA_NO_VULKAN, noVulkan)
+            ctx.startService(intent)
+        }
+
+        fun killChild(ctx: Context, virtualPid: Int, darwinSig: Int) {
+            val intent = Intent(ctx, JavaProbeService::class.java)
+                .setAction(ACTION_KILL_CHILD)
+                .putExtra(EXTRA_CHILD_PID, virtualPid)
+                .putExtra(EXTRA_KILL_SIG, darwinSig)
+            ctx.startService(intent)
+        }
     }
 
     @Volatile private var running = false
+    @Volatile private var activeChildPid = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (running) return START_NOT_STICKY
+        val action = intent?.action.orEmpty()
+        if (action == ACTION_KILL_CHILD) {
+            val targetPid = intent?.getIntExtra(EXTRA_CHILD_PID, 0) ?: 0
+            val sig = intent?.getIntExtra(EXTRA_KILL_SIG, 15) ?: 15
+            if (running && targetPid == activeChildPid) {
+                Log.w(TAG, "ACTION_KILL_CHILD received for virtualPid=$targetPid sig=$sig; terminating :probe process")
+                android.os.Process.killProcess(android.os.Process.myPid())
+            }
+            return START_NOT_STICKY
+        }
+
+        val isChildMode = (action == ACTION_SPAWN_CHILD)
+        val childPid = intent?.getIntExtra(EXTRA_CHILD_PID, 0) ?: 0
+        val ipcSocketName = intent?.getStringExtra(EXTRA_IPC_SOCKET).orEmpty()
+
+        if (running) {
+            if (isChildMode && ipcSocketName.isNotEmpty()) {
+                Thread({
+                    runCatching {
+                        LocalSocket().use { sock ->
+                            sock.connect(LocalSocketAddress(ipcSocketName, LocalSocketAddress.Namespace.ABSTRACT))
+                            sock.outputStream.write("BUSY\n".toByteArray(Charsets.UTF_8))
+                            sock.outputStream.flush()
+                        }
+                    }
+                }, "JavaProbeBusy").start()
+            }
+            return START_NOT_STICKY
+        }
+
         val gameRoot = intent?.getStringExtra(EXTRA_GAME_ROOT).orEmpty()
         val dataDir = intent?.getStringExtra(EXTRA_DATA_DIR).orEmpty()
         val logPath = intent?.getStringExtra(EXTRA_LOG_PATH).orEmpty()
@@ -78,6 +162,7 @@ class JavaProbeService : Service() {
         val cwd = intent?.getStringExtra(EXTRA_CWD).orEmpty()
         val driverDir = intent?.getStringExtra(EXTRA_DRIVER_DIR).orEmpty()
         val driverLib = intent?.getStringExtra(EXTRA_DRIVER_LIB).orEmpty()
+        val noVulkan = intent?.getBooleanExtra(EXTRA_NO_VULKAN, isChildMode) ?: isChildMode
         if (logPath.isEmpty()) {
             stopSelf(startId)
             return START_NOT_STICKY
@@ -87,15 +172,38 @@ class JavaProbeService : Service() {
         val jreFolder: File? = if (!jreFolderPath.isNullOrEmpty()) File(jreFolderPath) else null
 
         running = true
+        activeChildPid = childPid
         Thread({
             var code = -1
             var failure: Throwable? = null
-            append(logPath, "start: pid=${android.os.Process.myPid()} exe=$exePath argv=${argv.joinToString(" ")} " +
-                "cwd=$cwd jreFolder=${jreFolder?.absolutePath ?: "(none)"} " +
-                "driver=${if (driverLib.isEmpty()) "system" else "$driverDir/$driverLib"} " +
-                "env=${env.joinToString(" ")}")
-
+            var ipcSock: LocalSocket? = null
             try {
+                if (isChildMode && ipcSocketName.isNotEmpty()) {
+                    ipcSock = LocalSocket().also { sock ->
+                        sock.connect(LocalSocketAddress(ipcSocketName, LocalSocketAddress.Namespace.ABSTRACT))
+                    }
+                    val cmdSock = ipcSock
+                    Thread({
+                        runCatching {
+                            val reader = cmdSock.inputStream.bufferedReader(Charsets.UTF_8)
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (line.startsWith("KILL ")) {
+                                    Log.w(TAG, "IPC KILL received for virtualPid=$childPid: $line")
+                                    append(logPath, "received IPC $line -> terminating :probe")
+                                    android.os.Process.killProcess(android.os.Process.myPid())
+                                }
+                            }
+                        }
+                    }, "JavaProbeIpc").apply { isDaemon = true }.start()
+                }
+
+                append(logPath, "start: mode=${if (isChildMode) "child" else "probe"} virtualPid=$childPid " +
+                    "pid=${android.os.Process.myPid()} exe=$exePath argv=${argv.joinToString(" ")} " +
+                    "cwd=$cwd noVulkan=$noVulkan jreFolder=${jreFolder?.absolutePath ?: "(none)"} " +
+                    "driver=${if (driverLib.isEmpty()) "system" else "$driverDir/$driverLib"} " +
+                    "env=${env.joinToString(" ")}")
+
                 var targetExe = exePath
                 var targetArgs = argv
                 var targetCwd = cwd
@@ -120,13 +228,21 @@ class JavaProbeService : Service() {
                     }
                 } else {
                     val arch = if (exePath.isNotEmpty()) ImportJre.parseMachOFile(File(exePath)) else "missing"
-                    val msg = "using bundled runtime: $exePath (arch=$arch)"
+                    val msg = "target executable: $exePath (arch=$arch)"
                     Log.i(TAG, msg)
                     append(logPath, msg)
+                    if (isChildMode && arch != "arm64") {
+                        val err = "ERROR: refusing to run non-ARM64 child binary ($arch): $exePath"
+                        Log.e(TAG, err)
+                        append(logPath, err)
+                        code = 86  // Darwin EBADARCH
+                        shouldRun = false
+                    }
                 }
 
                 if (shouldRun) {
-                    append(logPath, "launch: targetExe=$targetExe targetArgs=${targetArgs.joinToString(" ")} targetCwd=$targetCwd")
+                    append(logPath, "launch: targetExe=$targetExe targetArgs=${targetArgs.joinToString(" ")} targetCwd=$targetCwd noVulkan=$noVulkan")
+                    MachlatorJni.nativeSetNextNoVulkan(noVulkan)
                     MachlatorJni.nativeSetLaunchScript(targetArgs, env, targetCwd)
                     code = MachlatorJni.nativeRunGame(
                         null, 1920, 1080, gameRoot, dataDir, logPath,
@@ -138,7 +254,7 @@ class JavaProbeService : Service() {
                 }
             } catch (t: Throwable) {
                 failure = t
-                Log.e(TAG, "Probe failed: ${t.message}", t)
+                Log.e(TAG, "Probe/child failed: ${t.message}", t)
             } finally {
                 val err = failure
                 append(logPath, if (err != null) {
@@ -146,6 +262,14 @@ class JavaProbeService : Service() {
                 } else {
                     "nativeRunGame returned $code (program exit code; 0 = success)"
                 })
+                if (ipcSock != null) {
+                    runCatching {
+                        ipcSock.outputStream.write("EXIT $code\n".toByteArray(Charsets.UTF_8))
+                        ipcSock.outputStream.flush()
+                    }
+                    runCatching { ipcSock.close() }
+                }
+                activeChildPid = 0
                 running = false
                 stopSelf(startId)
             }

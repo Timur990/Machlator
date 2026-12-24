@@ -1,3 +1,4 @@
+#include "child_process.hpp"
 #include "darwin_crt.hpp"
 #include "cold_memory.hpp"
 #include "darwin_abi.hpp"
@@ -1030,11 +1031,23 @@ int darwin_dup2(int from, int to) {
 // exec; here they are the game's, and stay as they are. The tail calls keep the caller's address for the functions
 // that report it.
 int close_unless_fork_child(int fd) {
-    if (in_fork_child()) return 0;
+    if (in_fork_child()) {
+        static std::atomic<uint32_t> n{0};
+        if (n.fetch_add(1, std::memory_order_relaxed) < 16) {
+            MLR_LOGI("MLR_CRT", "close(fd %d) in fork child ignored (fd forwarding not implemented)", fd);
+        }
+        return 0;
+    }
     [[clang::musttail]] return darwin_close(fd);
 }
 int dup2_unless_fork_child(int from, int to) {
-    if (in_fork_child()) return to;
+    if (in_fork_child()) {
+        static std::atomic<uint32_t> n{0};
+        if (n.fetch_add(1, std::memory_order_relaxed) < 16) {
+            MLR_LOGI("MLR_CRT", "dup2(%d -> %d) in fork child ignored (fd forwarding not implemented)", from, to);
+        }
+        return to;
+    }
     [[clang::musttail]] return darwin_dup2(from, to);
 }
 // A read the child's part would wait in: only the parent's part could write the bytes, and it runs after the child's.
@@ -2381,8 +2394,21 @@ void register_darwin_symbols(
     reg("_realpath", &darwin_realpath);
     reg("_umask", &umask);
     reg("_getpwnam", +[](const char*) -> void* { return nullptr; });  // no user database
-    reg("_wait", +[](int*) -> int { *darwin_errno_ptr() = 10; return -1; });  // ECHILD: no child processes
-    reg("_wait4", +[](int, int*, int, void*) -> int { *darwin_errno_ptr() = 10; return -1; });
+    reg("_wait", +[](int* status) -> int {
+        int err = 0;
+        const int r = child_process::registry().wait_for(-1, status, 0, err);
+        if (r < 0) *darwin_errno_ptr() = err;
+        MLR_LOGI("MLR_SYS", "wait() -> %d (status=0x%x, err=%d)", r, status ? *status : 0, err);
+        return r;
+    });
+    reg("_wait4", +[](int pid, int* status, int options, void*) -> int {
+        int err = 0;
+        const int r = child_process::registry().wait_for(pid, status, options, err);
+        if (r < 0) *darwin_errno_ptr() = err;
+        MLR_LOGI("MLR_SYS", "wait4(pid=%d, options=0x%x) -> %d (status=0x%x, err=%d)", pid, options, r,
+                 status ? *status : 0, err);
+        return r;
+    });
     reg("_proc_pid_rusage", +[](int, int, void*) -> int { *darwin_errno_ptr() = 45; return -1; });  // ENOTSUP
     // msync: MS_ASYNC 1 and MS_INVALIDATE 2 are the same; Darwin MS_SYNC is 0x10, Linux 4.
     reg("_msync", +[](void* addr, size_t len, int flags) -> int {
@@ -2647,9 +2673,12 @@ void register_darwin_symbols(
         return cmd ? 127 : 0;  // system(NULL) asks whether a shell exists: no
     });
     // wait3: this process never has children of its own (fork / posix_spawn are refused): ECHILD.
-    reg("_wait3", +[](int*, int, void*) -> int {
-        *darwin_errno_ptr() = 10;  // Darwin ECHILD
-        return -1;
+    reg("_wait3", +[](int* status, int options, void*) -> int {
+        int err = 0;
+        const int r = child_process::registry().wait_for(-1, status, options, err);
+        if (r < 0) *darwin_errno_ptr() = err;
+        MLR_LOGI("MLR_SYS", "wait3(options=0x%x) -> %d (status=0x%x, err=%d)", options, r, status ? *status : 0, err);
+        return r;
     });
     reg("_herror", +[](const char* s) { MLR_LOGW("MLR_SYS", "herror: %s: host lookup failed", s ? s : ""); });
     reg("_closelog", &darwin_closelog);

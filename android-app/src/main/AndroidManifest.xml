@@ -152,5 +152,11 @@
                 <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
             </intent-filter>
         </provider>
+        <!-- Stage-1 JRE import feature -->
+        <activity
+            android:name=".ImportJreActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Machlator" />
+
     </application>
 </manifest>

@@ -1818,6 +1818,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         if (!psoWarmupOnly) {
             Relaunch.runningDataDir = dataDir
             MachlatorJni.attachRelauncher(this)
+            MachlatorJni.attachChildSpawner(this)
         }
         // The HUD's updater (it finds the temperature sensors on its first runs, on this thread) starts with the game's
         // start, after the screen's turn (settleScreen), not in the middle of it.

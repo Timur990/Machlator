@@ -55,6 +55,7 @@
 #include "../core/logger.hpp"
 #include "../core/memory_fault_hook.hpp"
 #include "../core/trampoline_pool.hpp"
+#include "../darwin/child_process.hpp"
 #include "../darwin/cold_memory.hpp"
 #include "../darwin/darwin_abi.hpp"
 #include "../darwin/playfab_party_stub.hpp"
@@ -1533,6 +1534,17 @@ GameLogCopy& game_log_copy() {
 std::atomic<void (*)(const char*)> g_relaunch_sink{nullptr};
 std::atomic<bool> g_relaunch_requested{false};  // spawn_prepare wrote <log folder>/machlator_relaunch
 
+std::atomic<ChildSpawnSinkFn> g_child_spawn_sink{nullptr};
+std::atomic<ChildKillSinkFn> g_child_kill_sink{nullptr};
+std::mutex g_child_cfg_mtx;
+struct ActiveChildDefaults {
+    std::string game_root;
+    std::string data_dir;
+    std::string vk_driver_dir;
+    std::string vk_driver_lib;
+};
+ActiveChildDefaults g_child_defaults;
+
 std::atomic<void (*)()> g_game_end_hook{nullptr};
 
 void on_process_end() {
@@ -1639,9 +1651,10 @@ std::string bundle_main_program(const std::string& app) {
     return name.empty() ? std::string() : app + "/Contents/MacOS/" + name;
 }
 
-int spawn_prepare(const std::string& host, const std::vector<std::string>& argv) {
+int spawn_prepare(const std::string& host, const std::vector<std::string>& argv,
+                  const std::vector<std::string>& envp, const std::string& caller_cwd, int child_pid) {
     char cwd[4096];
-    const std::string here = getcwd(cwd, sizeof(cwd)) ? cwd : "";
+    const std::string here = !caller_cwd.empty() ? caller_cwd : (getcwd(cwd, sizeof(cwd)) ? cwd : "");
     std::string target;
     std::vector<std::string> args;
     if (host == "open") {
@@ -1683,16 +1696,51 @@ int spawn_prepare(const std::string& host, const std::vector<std::string>& argv)
     if (asked_dir) target = bundle_main_program(target);
     const std::string own_bundle = target.empty() ? std::string() : bundle_of_executable(target);
     if (target.empty() || own_bundle.empty()) {
+        // Standalone non-.app executable (e.g. runtime/bin/java): try concurrent Android child process (:probe)
+        // when a child spawn sink is attached. Never silently substitute an x86_64 binary.
+        vfs::ensure_file(target);
+        const ProgramKind kind = target.empty() ? ProgramKind::kMissing : probe_program(target);
+        ChildSpawnSinkFn sink = g_child_spawn_sink.load(std::memory_order_acquire);
+        if (kind == ProgramKind::kArm64 && sink != nullptr) {
+            ChildSpawnRequest req;
+            req.virtual_pid = child_pid;
+            req.exe_path = target;
+            req.argv = args;
+            req.envp = envp;
+            req.cwd = here;
+            req.no_vulkan = true;
+            {
+                std::lock_guard<std::mutex> lk(g_child_cfg_mtx);
+                req.game_root = g_child_defaults.game_root;
+                req.data_dir = g_child_defaults.data_dir;
+                req.vk_driver_dir = g_child_defaults.vk_driver_dir;
+                req.vk_driver_lib = g_child_defaults.vk_driver_lib;
+            }
+            if (g_crash_dump_dir[0] != '\0') {
+                req.log_path = std::string(g_crash_dump_dir) + "/child_" + std::to_string(child_pid) + ".log";
+            }
+            darwin::child_process::registry().register_running(child_pid, target);
+            if (!sink(req)) {
+                MLR_LOGE(kTag, "spawn: child runner refused '%s' (virtual pid=%d)", target.c_str(), child_pid);
+                darwin::child_process::registry().remove(child_pid);
+                return darwin::kDarwinEIO;
+            }
+            MLR_LOGI(kTag, "spawn: started standalone ARM64 Mach-O '%s' in separate Android child process "
+                     "(virtual pid=%d, no_vulkan=1, args=%zu, env=%zu, log='%s')",
+                     target.c_str(), child_pid, req.argv.size(), req.envp.size(), req.log_path.c_str());
+            return 0;
+        }
         struct stat target_st {};
         const bool target_exists = !target.empty() && ::stat(target.c_str(), &target_st) == 0;
-        MLR_LOGW(kTag, "spawn: '%s' is not the program of an .app bundle: not started (ENOEXEC; the fork/exec child "
-                 "then exits and fork reports -1/EAGAIN). cwd='%s', asked='%s', target_exists=%s, target_mode=0%o, "
-                 "bundle_of_executable='%s'. A second Mach-O program cannot run beside the game in this process; only "
-                 "the main program of an .app bundle is handed to the launcher (%s/machlator_relaunch)",
-                 target.c_str(), here.c_str(), host.c_str(), target_exists ? "yes" : "no",
-                 target_exists ? static_cast<unsigned>(target_st.st_mode & 07777) : 0u, own_bundle.c_str(),
-                 g_crash_dump_dir[0] ? g_crash_dump_dir : "<no log folder>");
-        return darwin::kDarwinENOEXEC;
+        MLR_LOGW(kTag, "spawn: '%s' is not the program of an .app bundle and cannot be started concurrently "
+                 "(kind=%s, sink=%s, cwd='%s', asked='%s', target_exists=%s, target_mode=0%o). "
+                 "No automatic substitution performed.",
+                 target.c_str(), program_kind_text(kind), sink ? "yes" : "no", here.c_str(), host.c_str(),
+                 target_exists ? "yes" : "no",
+                 target_exists ? static_cast<unsigned>(target_st.st_mode & 07777) : 0u);
+        return kind == ProgramKind::kMissing ? darwin::kDarwinENOENT
+               : kind == ProgramKind::kOtherCpu ? darwin::kDarwinEBADARCH
+                                                : darwin::kDarwinENOEXEC;
     }
     vfs::ensure_file(target);
     const ProgramKind kind = probe_program(target);
@@ -2467,7 +2515,7 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
 
 // Host implementations of what the game imports: Darwin libc, libc++, the ObjC runtime, frameworks, audio, Metal.
 void register_host_symbols(loader::SymbolResolver& resolver, loader::DyldRuntime& dyld, const std::string& exe_path,
-                           gfx::vk::VkContext& vk_ctx, bool discord_stub) {
+                           gfx::vk::VkContext* vk_ctx, bool discord_stub) {
     darwin::register_darwin_symbols(resolver, &dyld, exe_path.c_str());
     darwin::register_libcxx_symbols(resolver);
     objc::register_objc_runtime(resolver);
@@ -2475,8 +2523,8 @@ void register_host_symbols(loader::SymbolResolver& resolver, loader::DyldRuntime
     frameworks::register_extended_framework_shims(resolver);
     frameworks::register_discord_stub(resolver, dyld, discord_stub);
     audio::register_audio_shims(resolver);
-    gfx::metal::register_metal_framework(resolver, &vk_ctx);
-    gfx::gl::register_opengl_framework(resolver, &vk_ctx);
+    gfx::metal::register_metal_framework(resolver, vk_ctx);
+    gfx::gl::register_opengl_framework(resolver, vk_ctx);
 }
 
 // Android (targetSdk 30+) gives every malloc() pointer a tag in the top byte (0xb4..., "tagged pointers", TBI); on
@@ -2907,6 +2955,16 @@ void report_fault(int sig, void* info_raw, void* uctx_raw, const char* follow_up
 void copy_game_log(const std::string& path, const char* tag) { game_log_copy().start(path, tag); }
 
 void set_relaunch_sink(void (*sink)(const char* request_file)) { g_relaunch_sink = sink; }
+void set_child_spawn_sink(ChildSpawnSinkFn sink) { g_child_spawn_sink.store(sink, std::memory_order_release); }
+void set_child_kill_sink(ChildKillSinkFn sink) {
+    g_child_kill_sink.store(sink, std::memory_order_release);
+    darwin::child_process::registry().set_kill_handler(sink);
+}
+void notify_child_exit(int virtual_pid, int exit_code, int term_signal) {
+    const bool updated = darwin::child_process::registry().mark_exited(virtual_pid, exit_code, term_signal);
+    MLR_LOGI(kTag, "child exit notification: virtual pid=%d exit_code=%d term_signal=%d updated=%s",
+             virtual_pid, exit_code, term_signal, updated ? "yes" : "no");
+}
 void set_game_end_hook(void (*hook)()) { g_game_end_hook = hook; }
 
 void set_store_args(std::vector<std::string> args) {
@@ -3001,8 +3059,19 @@ int run_game(const RunnerConfig& cfg) {
 
     auto world = std::make_unique<GameWorld>();
     gfx::vk::VkContext& vk_ctx = world->vk_ctx;
-    if (other_first) vk_ctx.set_placed_maps_requested(first.gpu_in_game_memory);
-    if (!init_vulkan(cfg, markers, vk_driver, paths, vk_ctx)) return 1;
+    if (cfg.no_vulkan) {
+        MLR_LOGI(kTag, "Headless no-Vulkan mode enabled: Vulkan device/swapchain initialization skipped");
+    } else {
+        if (other_first) vk_ctx.set_placed_maps_requested(first.gpu_in_game_memory);
+        if (!init_vulkan(cfg, markers, vk_driver, paths, vk_ctx)) return 1;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_child_cfg_mtx);
+        g_child_defaults.game_root = cfg.game_root;
+        g_child_defaults.data_dir = cfg.data_dir;
+        g_child_defaults.vk_driver_dir = cfg.vk_driver_dir;
+        g_child_defaults.vk_driver_lib = cfg.vk_driver_lib;
+    }
 
     TrampolinePool& trampolines = world->trampolines;
     loader::SymbolResolver& resolver = world->resolver;
@@ -3042,7 +3111,7 @@ int run_game(const RunnerConfig& cfg) {
     frameworks::set_mac_address(cfg.mac_address);
     // Steam DRM-free: the offline Steam API shim pretends init succeeded (game setting; before register_host_symbols).
     frameworks::set_steam_drm_free(cfg.steam_drm_free);
-    register_host_symbols(resolver, dyld, paths.exe_path, vk_ctx, cfg.discord_stub);
+    register_host_symbols(resolver, dyld, paths.exe_path, cfg.no_vulkan ? nullptr : &vk_ctx, cfg.discord_stub);
     // The engine module of this game, if its bundle is recognised: after the core's shims, it fills only the names
     // nobody else provides.
     EngineModule* engine = find_engine_for(paths.bundle_dir);
@@ -3063,7 +3132,7 @@ int run_game(const RunnerConfig& cfg) {
     // HTTP, certificate checks and the keychain on the host's network (frameworks_net.inl): last, so they replace the
     // offline fallbacks of the same names above.
     frameworks::register_host_net_shims(resolver);
-    if (warm_up_pso_library(cfg, engine ? engine->shader_libraries(paths.bundle_dir) : std::vector<std::string>{})) {
+    if (!cfg.no_vulkan && warm_up_pso_library(cfg, engine ? engine->shader_libraries(paths.bundle_dir) : std::vector<std::string>{})) {
         // As after a game's main(): a thread may still be inside the driver's compiler with a kernel that takes it half a
         // minute, and the device must not go from under it (SIGABRT in Mali's driver, "mutex_lock called on a destroyed
         // mutex", 2026-12-22). The launcher ends the process.
@@ -3074,7 +3143,7 @@ int run_game(const RunnerConfig& cfg) {
     }
     // Steam Cloud saves sync before the game reads them (MACHLATOR_CLOUD_SAVES, Steam mode only).
     frameworks::steam_cloud_before_start(cfg.data_dir);
-    if (!markers.no_shader_pretranslate) {
+    if (!cfg.no_vulkan && !markers.no_shader_pretranslate) {
         // After the warm-up (which needs the cores) and in parallel with the game's start: every shader of the shader
         // caches the profile names goes into the SPIR-V cache, once per cache variant.
         std::vector<std::string> caches;
@@ -3082,7 +3151,7 @@ int run_game(const RunnerConfig& cfg) {
         if (!caches.empty()) gfx::metal::start_shader_pretranslation(std::move(caches));
     }
 
-    if (cfg.ab_flags & RunnerConfig::kExpRam8Gb) simulate_8gb_phone(vk_ctx);
+    if (!cfg.no_vulkan && (cfg.ab_flags & RunnerConfig::kExpRam8Gb)) simulate_8gb_phone(vk_ctx);
     // Placeholder classes and zeroed data slots for an engine module's game and for any game without a profile
     // (Control, 0.1.67 log 174258: no profile, no module, crashed on a constant bound to a stub address); Cyberpunk
     // keeps the binding it was tested with.
@@ -3148,8 +3217,10 @@ int run_game(const RunnerConfig& cfg) {
     }, false);
     // Deliberately never freed: see GameWorld above. The launcher ends the process right after this returns.
     (void)world.release();
-    gfx::metal::shutdown_flush();  // pipeline cache + log
-    gfx::vk::restore_gpu_power();
+    if (!cfg.no_vulkan) {
+        gfx::metal::shutdown_flush();  // pipeline cache + log
+        gfx::vk::restore_gpu_power();
+    }
     std::fflush(stdout);
     std::fflush(stderr);
     // A game whose main() returned (one that calls exit() comes by on_process_end): its changed saves go to Steam Cloud,

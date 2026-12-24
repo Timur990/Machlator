@@ -126,6 +126,151 @@ object MachlatorJni {
     @JvmStatic
     external fun nativeSetRelaunchSink(present: Boolean)
 
+    // --- Concurrent standalone ARM64 Mach-O child process (:probe, e.g. bin/java) ---
+
+    @Volatile private var childContext: Context? = null
+    private val childSockets = java.util.concurrent.ConcurrentHashMap<Int, android.net.LocalSocket>()
+    private const val CHILD_CONNECT_TIMEOUT_MS = 15_000
+
+    /** Before nativeRunGame: enables spawning standalone non-.app ARM64 Mach-O children in :probe. */
+    fun attachChildSpawner(context: Context) {
+        childContext = context.applicationContext
+        nativeSetChildSpawnSink(true)
+    }
+
+    /** Called by the runtime when a non-.app ARM64 Mach-O child is spawned alongside the live game process. */
+    @JvmStatic
+    fun spawnChild(
+        virtualPid: Int,
+        exePath: String,
+        argv: Array<String>,
+        envp: Array<String>,
+        cwd: String,
+        gameRoot: String,
+        dataDir: String,
+        logPath: String,
+        driverDir: String,
+        driverLib: String,
+        noVulkan: Boolean,
+    ): Boolean {
+        val ctx = childContext ?: return false
+        val socketName = "machlator_child_${android.os.Process.myPid()}_$virtualPid"
+        val server = try {
+            android.net.LocalServerSocket(socketName)
+        } catch (e: Exception) {
+            android.util.Log.e("MLR_CHILD", "LocalServerSocket($socketName) failed: $e")
+            return false
+        }
+
+        // Start watcher thread before launching service so :probe can connect immediately.
+        val ready = java.util.concurrent.CountDownLatch(1)
+        Thread({
+            var conn: android.net.LocalSocket? = null
+            var reported = false
+            try {
+                // Use accept with timeout via reflection-free approach: close server on timeout timer.
+                val timer = java.util.Timer("mlr-child-timeout-$virtualPid", true)
+                val connected = java.util.concurrent.atomic.AtomicBoolean(false)
+                timer.schedule(object : java.util.TimerTask() {
+                    override fun run() {
+                        if (!connected.get()) {
+                            runCatching { server.close() }
+                        }
+                    }
+                }, CHILD_CONNECT_TIMEOUT_MS.toLong())
+
+                ready.countDown()
+                conn = server.accept()
+                connected.set(true)
+                timer.cancel()
+                childSockets[virtualPid] = conn
+
+                val reader = conn.inputStream.bufferedReader(Charsets.UTF_8)
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    when {
+                        line.startsWith("EXIT ") -> {
+                            val code = line.removePrefix("EXIT ").trim().toIntOrNull() ?: -1
+                            nativeNotifyChildExit(virtualPid, code, 0)
+                            reported = true
+                            break
+                        }
+                        line.startsWith("BUSY") -> {
+                            android.util.Log.w("MLR_CHILD", "Child service :probe is busy; pid=$virtualPid rejected")
+                            nativeNotifyChildExit(virtualPid, 16 /* EBUSY */, 0)
+                            reported = true
+                            break
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("MLR_CHILD", "IPC watcher ended for pid=$virtualPid: $e")
+            } finally {
+                ready.countDown()
+                childSockets.remove(virtualPid)
+                runCatching { conn?.close() }
+                runCatching { server.close() }
+                if (!reported) {
+                    // Child crashed, was killed by Android OOM/SIGKILL, or timed out connecting -> wake waitpid().
+                    nativeNotifyChildExit(virtualPid, -1, 9 /* SIGKILL */)
+                }
+            }
+        }, "mlr-child-watch-$virtualPid").start()
+
+        runCatching { ready.await(1, java.util.concurrent.TimeUnit.SECONDS) }
+
+        return try {
+            JavaProbeService.startChild(
+                ctx = ctx,
+                virtualPid = virtualPid,
+                ipcSocketName = socketName,
+                gameRoot = gameRoot,
+                dataDir = dataDir,
+                logPath = logPath,
+                exePath = exePath,
+                argv = argv,
+                env = envp,
+                cwd = cwd,
+                driverDir = driverDir,
+                driverLib = driverLib,
+                noVulkan = noVulkan,
+            )
+            true
+        } catch (e: Exception) {
+            android.util.Log.e("MLR_CHILD", "Failed to start JavaProbeService for pid=$virtualPid: $e")
+            runCatching { server.close() }
+            false
+        }
+    }
+
+    /** Sends a signal request to a running child process in :probe. */
+    @JvmStatic
+    fun killChild(virtualPid: Int, darwinSig: Int): Boolean {
+        val sock = childSockets[virtualPid]
+        if (sock != null) {
+            val sent = runCatching {
+                sock.outputStream.write("KILL $darwinSig\n".toByteArray(Charsets.UTF_8))
+                sock.outputStream.flush()
+                true
+            }.getOrDefault(false)
+            if (sent) return true
+        }
+        val ctx = childContext ?: return false
+        return runCatching {
+            JavaProbeService.killChild(ctx, virtualPid, darwinSig)
+            true
+        }.getOrDefault(false)
+    }
+
+    @JvmStatic
+    external fun nativeSetNextNoVulkan(on: Boolean)
+
+    @JvmStatic
+    external fun nativeSetChildSpawnSink(present: Boolean)
+
+    @JvmStatic
+    external fun nativeNotifyChildExit(virtualPid: Int, exitCode: Int, termSignal: Int)
+
     /** The game screen's question about Steam Cloud saves that differ on both sides: 0 cloud, 1 phone, -1 none. */
     @Volatile private var cloudAsker: ((String) -> Int)? = null
 
