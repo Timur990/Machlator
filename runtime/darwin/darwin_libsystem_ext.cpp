@@ -2833,6 +2833,7 @@ int spawn_program(pid_t* pid, const char* path, char* const* argv, bool search, 
 
     if (pid) *pid = child_pid;
     return 0;
+}
 
 // --- fork / vfork ---------------------------------------------------------------------------------------------------
 // No second process: the child's part of the caller runs first, in this thread, up to its exec or _exit, then fork
