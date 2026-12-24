@@ -90,6 +90,7 @@ class JavaProbeService : Service() {
             driverDir: String,
             driverLib: String,
             noVulkan: Boolean = true,
+            jreFolder: String? = null,
         ) {
             val intent = Intent(ctx, JavaProbeService::class.java)
                 .setAction(ACTION_SPAWN_CHILD)
@@ -105,6 +106,7 @@ class JavaProbeService : Service() {
                 .putExtra(EXTRA_DRIVER_DIR, driverDir)
                 .putExtra(EXTRA_DRIVER_LIB, driverLib)
                 .putExtra(EXTRA_NO_VULKAN, noVulkan)
+            if (!jreFolder.isNullOrEmpty()) intent.putExtra(EXTRA_JRE_FOLDER, jreFolder)
             ctx.startService(intent)
         }
 
@@ -210,7 +212,7 @@ class JavaProbeService : Service() {
                 var shouldRun = true
                 var dyldLibPath: String? = null
 
-                if (jreFolder != null) {
+                if (jreFolder != null && File(exePath).name == "java") {
                     val validation = ImportJre.validateJreFolder(jreFolder)
                     if (validation.valid) {
                         val javaPath = File(jreFolder, "bin/java")

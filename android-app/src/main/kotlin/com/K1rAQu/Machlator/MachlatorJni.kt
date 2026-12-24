@@ -129,12 +129,14 @@ object MachlatorJni {
     // --- Concurrent standalone ARM64 Mach-O child process (:probe, e.g. bin/java) ---
 
     @Volatile private var childContext: Context? = null
+@Volatile private var childJreFolder: String? = null
     private val childSockets = java.util.concurrent.ConcurrentHashMap<Int, android.net.LocalSocket>()
     private const val CHILD_CONNECT_TIMEOUT_MS = 15_000
 
     /** Before nativeRunGame: enables spawning standalone non-.app ARM64 Mach-O children in :probe. */
-    fun attachChildSpawner(context: Context) {
+    fun attachChildSpawner(context: Context, jreFolder: String? = null) {
         childContext = context.applicationContext
+        childJreFolder = jreFolder
         nativeSetChildSpawnSink(true)
     }
 
@@ -234,6 +236,7 @@ object MachlatorJni {
                 driverDir = driverDir,
                 driverLib = driverLib,
                 noVulkan = noVulkan,
+                jreFolder = childJreFolder,
             )
             true
         } catch (e: Exception) {
