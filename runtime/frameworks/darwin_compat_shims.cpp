@@ -1824,23 +1824,37 @@ struct CfTimerObj : objc::ObjcObject {
     void (*info_release)(const void*);
     void* ns_timer;  // not owned: the run loop keeps it while it is valid
     bool valid;
+    bool on_main;  // added to the main run loop
 };
+double cf_absolute_now();
+// A one-shot NSTimer for t->fire_at; a repeating CF timer is armed again after each callout.
+void cf_timer_arm(CfTimerObj* t) {
+    if (void* old = std::exchange(t->ns_timer, nullptr)) msg<void>(old, "invalidate");
+    const double left = t->fire_at - cf_absolute_now();
+    if (!t->valid || left > 1.0e9) return;  // 30 years and more: never
+    t->ns_timer = msg(objc::lookup_class("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+                      std::max(0.0, left), static_cast<void*>(t), objc::register_selector("mlrTimerFired:"),
+                      static_cast<void*>(nullptr), false);
+}
 objc::ObjcClass* cf_timer_class() {
     static objc::ObjcClass* const s_cls = [] {
         objc::ObjcClass* c = objc::register_class("__NSCFTimer", objc::lookup_class("NSObject"), sizeof(CfTimerObj));
         objc::register_method(c, "mlrTimerFired:", reinterpret_cast<objc::IMP>(+[](CfTimerObj* t, objc::SEL, void*) {
             if (!t->valid) return;
+            t->ns_timer = nullptr;
             if (t->interval <= 0.0) {
                 t->valid = false;
-                t->ns_timer = nullptr;
+            } else {
+                t->fire_at = cf_absolute_now() + t->interval;
             }
             if (t->callout) t->callout(t, t->info);
+            // the callout may have invalidated the timer or armed it itself (CFRunLoopTimerSetNextFireDate)
+            if (t->valid && !t->ns_timer) cf_timer_arm(t);
         }));
         return c;
     }();
     return s_cls;
 }
-double cf_absolute_now();
 void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uint64_t, long, void (*callout)(void*, void*),
                                      const CfTimerContext* ctx) {
     auto* t = static_cast<CfTimerObj*>(objc::alloc_object(cf_timer_class(), sizeof(CfTimerObj)));
@@ -1851,6 +1865,7 @@ void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uin
     t->info_release = ctx ? ctx->release : nullptr;
     t->ns_timer = nullptr;
     t->valid = true;
+    t->on_main = false;
     objc::set_object_dtor(t, +[](objc::ObjcObject* o) {
         auto* self = static_cast<CfTimerObj*>(o);
         if (self->info_release && self->info) self->info_release(self->info);
@@ -1860,8 +1875,6 @@ void* compat_cf_runloop_timer_create(void*, double fire_at, double interval, uin
 void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void*) {
     auto* t = static_cast<CfTimerObj*>(timer);
     if (!t || objc::object_class(t) != cf_timer_class() || !t->valid || t->ns_timer) return;
-    const double left = t->fire_at - cf_absolute_now();
-    if (left > 1.0e9) return;  // 30 years and more: never
     const RunLoopObj* rl = as_run_loop(rl_raw);
     if (!rl || !rl->is_main) {
         static std::atomic<int> s_logged{0};
@@ -1870,10 +1883,20 @@ void compat_cf_runloop_add_timer(void* rl_raw, void* timer, void*) {
         }
         return;
     }
-    const bool repeats = t->interval > 0.0;
-    t->ns_timer = msg(objc::lookup_class("NSTimer"), "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
-                      repeats ? t->interval : std::max(0.0, left), static_cast<void*>(t),
-                      objc::register_selector("mlrTimerFired:"), static_cast<void*>(nullptr), repeats);
+    t->on_main = true;
+    cf_timer_arm(t);
+}
+// Qt's event dispatcher keeps one CF timer and moves it to the next QTimer that is due.
+void compat_cf_runloop_timer_set_next_fire_date(void* timer, double fire_at) {
+    auto* t = static_cast<CfTimerObj*>(timer);
+    if (!t || objc::object_class(t) != cf_timer_class() || !t->valid) return;
+    t->fire_at = fire_at;
+    if (!t->on_main) return;
+    if (current_run_loop() != static_cast<void*>(g_main_rl)) {
+        MLR_LOGW(kTag, "CFRunLoopTimerSetNextFireDate from another thread: not rearmed");
+        return;
+    }
+    cf_timer_arm(t);
 }
 void compat_cf_runloop_timer_invalidate(void* timer) {
     auto* t = static_cast<CfTimerObj*>(timer);
@@ -5110,6 +5133,7 @@ void register_darwin_compat_shims(loader::SymbolResolver& resolver, loader::Dyld
     reg(cf, "_CFRunLoopStop", &cf_runloop_stop);
     reg(cf, "_CFRunLoopTimerCreate", &compat_cf_runloop_timer_create);
     reg(cf, "_CFRunLoopAddTimer", &compat_cf_runloop_add_timer);
+    reg(cf, "_CFRunLoopTimerSetNextFireDate", &compat_cf_runloop_timer_set_next_fire_date);
     reg(cf, "_CFRunLoopTimerInvalidate", &compat_cf_runloop_timer_invalidate);
     reg(cf, "_CFBundleGetMainBundle", &compat_cf_bundle_get_main);
     reg(cf, "_CFBundleGetValueForInfoDictionaryKey", &compat_cf_bundle_get_info_value);

@@ -212,7 +212,8 @@ class JavaProbeService : Service() {
                 var shouldRun = true
                 var dyldLibPath: String? = null
 
-                if (jreFolder != null && File(exePath).name == "java") {
+                // The imported JRE is for the manual probe only: a program of the game runs as it is.
+                if (!isChildMode && jreFolder != null && File(exePath).name == "java") {
                     val validation = ImportJre.validateJreFolder(jreFolder)
                     if (validation.valid) {
                         val javaPath = File(jreFolder, "bin/java")
