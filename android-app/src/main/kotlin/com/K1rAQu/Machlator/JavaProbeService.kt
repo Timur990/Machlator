@@ -296,6 +296,26 @@ class JavaProbeService : Service() {
                 }
 
                 if (shouldRun) {
+                    // Cristalix's launcher main is supplied by the runtime's launcher.jar, not the default "." classpath.
+                    // Add it only when present and only when the caller did not provide an explicit class path.
+                    val launcherMainIndex = targetArgs.indexOf("java.lang.launcher.LauncherMain")
+                    if (launcherMainIndex >= 0) {
+                        val hasExplicitClassPath = targetArgs.take(launcherMainIndex).any {
+                            it == "-cp" || it == "-classpath" || it == "--class-path"
+                        }
+                        val runtimeHome = File(targetExe).parentFile?.parentFile
+                        val launcherJar = runtimeHome?.let { File(it, "lib/launcher.jar") }
+                        if (!hasExplicitClassPath && launcherJar?.isFile == true) {
+                            val argsWithLauncher = targetArgs.toMutableList()
+                            argsWithLauncher.add(launcherMainIndex, "-cp")
+                            argsWithLauncher.add(launcherMainIndex + 1, launcherJar.absolutePath)
+                            targetArgs = argsWithLauncher.toTypedArray()
+                            append(logPath, "launch: added Cristalix launcher classpath: ${launcherJar.absolutePath}")
+                        } else if (!hasExplicitClassPath) {
+                            append(logPath, "launch: launcher.jar not found at ${launcherJar?.absolutePath ?: "(runtime path unavailable)"}")
+                        }
+                    }
+
                     // Add DYLD_LIBRARY_PATH for the JRE's lib/ directory so dyld can find libjvm.dylib and libjli.dylib
                     val envWithDyldLib = if (dyldLibPath != null)
                         env + ("DYLD_LIBRARY_PATH=$dyldLibPath")
